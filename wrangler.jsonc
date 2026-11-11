@@ -1,0 +1,69 @@
+// perchlight-crashes: Worker + D1 (issues, counts, events) + R2 (minidumps, raw reports).
+// Secrets are never set here. Locally they go in .dev.vars (see .dev.vars.example);
+// in production: npx wrangler secret put ADMIN_TOKEN
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "perchlight-crashes",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+
+  "d1_databases": [
+    { "binding": "DB", "database_name": "perchlight-crashes", "migrations_dir": "migrations" }
+  ],
+
+  // Minidumps and raw reports. R2 needs a payment method on file to be turned
+  // on (staying inside the free tier costs nothing). Without R2, delete this
+  // block: errors still work, and minidump uploads are refused with a counted 507.
+  "r2_buckets": [{ "binding": "DUMPS", "bucket_name": "perchlight-crashes" }],
+
+  // Email to your own verified address (Email Routing > Destination addresses).
+  "send_email": [{ "name": "EMAIL" }],
+
+  // Optional: Cloudflare's Rate Limiting binding, per install (or IP when there's
+  // no install id). Without it, a per-isolate limit of RATE_PER_MINUTE is used,
+  // plus the daily budget. Whether the Free plan offers it is unconfirmed; see README.
+  // "ratelimits": [{ "name": "LIMITER", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } }],
+
+  // Optional: your perchlight-updates database (same account), to show each
+  // release's channel and rollout next to its crashes. Read only.
+  // "d1_databases" entry: { "binding": "UPDATES_DB", "database_name": "perchlight-updates", "database_id": "..." }
+
+  // Every hour at 23 minutes past: retention, alert retries and digests, the
+  // daily summary. The free plan allows 5 cron triggers per account; this uses 1.
+  "triggers": { "crons": ["23 * * * *"] },
+
+  "vars": {
+    // Email: TO must be a verified destination address in Email Routing;
+    // FROM must be an address on a domain with Email Routing on.
+    "ALERT_EMAIL_TO": "",
+    "ALERT_EMAIL_FROM": "",
+    // A webhook as well, or instead (set WEBHOOK_URL as a secret):
+    // "discord", "slack", "ntfy" or "json".
+    "WEBHOOK_FORMAT": "json",
+    // At most this many alerts an hour; the rest arrive as one digest.
+    "ALERTS_PER_HOUR": "10",
+    // "true": one message a day at SUMMARY_HOUR (UTC) with yesterday's counts.
+    "DAILY_SUMMARY": "false",
+    "SUMMARY_HOUR": "8",
+    // Daily budget, for all projects together. Past it: 429 until 00:00 UTC.
+    "DAILY_EVENTS": "2000",
+    "DAILY_R2_MB": "100",
+    // Storage caps, under the free 10 GB of R2 and 5 GB of D1.
+    "R2_CAP_GB": "8",
+    "D1_CAP_GB": "4",
+    // Largest upload (compressed), and the largest compressed body read inline.
+    "MAX_UPLOAD_MB": "20",
+    "INLINE_DECOMPRESS_MAX": "1048576",
+    // Stored events per issue per day; more are counted only.
+    "EVENTS_PER_ISSUE_PER_DAY": "100",
+    // Reports a minute per install (or IP), when there's no LIMITER binding.
+    "RATE_PER_MINUTE": "10",
+    "RETENTION_EVENTS_DAYS": "90",
+    "RETENTION_DUMPS_DAYS": "30",
+    // "true": keep the sender's IP address in each event. Off by default.
+    "KEEP_IP": "false"
+  }
+
+  // Your own domain, once it works on workers.dev:
+  // "routes": [{ "pattern": "crashes.example.com", "custom_domain": true }]
+}

@@ -1,0 +1,35 @@
+{
+  "name": "perchlight-crashes",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A free, self-hosted crash and error report collector for desktop apps and games on Cloudflare Workers + D1 + R2: Electron crashReporter and Sentry SDKs send to it unchanged, reports are grouped into issues with one alert per new issue or regression.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "perchlight-crashes": "cli/perchlight-crashes.mjs"
+  },
+  "scripts": {
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "test": "vitest run && node --test \"test/node/*.test.mjs\"",
+    "cli": "node cli/perchlight-crashes.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_TOKEN": {
+        "description": "Required. A long random string, e.g. from `openssl rand -hex 32` (at least 16 characters). The command-line tool uses it to list issues, resolve them and process minidumps. Keep it secret."
+      },
+      "WEBHOOK_URL": {
+        "description": "Optional. A Discord, Slack or ntfy webhook URL for new-issue and regression alerts (set WEBHOOK_FORMAT to match). Leave empty for email only."
+      }
+    }
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.6.1",
+    "vitest": "^5.1.0",
+    "wrangler": "^4.159.0"
+  }
+}

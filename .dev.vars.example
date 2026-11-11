@@ -1,0 +1,8 @@
+# Copy to .dev.vars for local development (`npm run dev`). Never commit .dev.vars.
+# In production, set each one with:  npx wrangler secret put <NAME>
+
+# A long random string (16+ characters). The command-line tool sends it.
+ADMIN_TOKEN=
+
+# Optional: a Discord / Slack / ntfy webhook URL for alerts.
+WEBHOOK_URL=

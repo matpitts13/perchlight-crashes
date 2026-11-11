@@ -1,0 +1,17 @@
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.env
+.env.*
+dist/
+coverage/
+*.log
+.DS_Store
+Thumbs.db
+graphify-out/
+wrangler.mine.jsonc
+e2e/node_modules/
+e2e/out/
+*.dmp
