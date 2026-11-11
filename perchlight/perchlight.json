@@ -1,0 +1,147 @@
+{
+  "$schema": "https://perchlight.ravenburst.com/schema/v1.json",
+  "version": 1,
+  "views": [
+    {
+      "id": "crashes-issues",
+      "title": "Issues",
+      "source": { "type": "d1", "database": "YOUR-D1-DATABASE-ID", "table": "issues" },
+      "columns": [
+        { "label": "Issue", "from": "id", "type": "number" },
+        { "label": "Title", "from": "title" },
+        { "label": "Where", "from": "culprit" },
+        { "label": "Kind", "from": "kind", "type": "enum", "options": ["error", "native", "native-pending", "native-failed", "unreadable"] },
+        { "label": "Status", "from": "status", "type": "enum", "options": ["unresolved", "resolved", "ignored", "merged"] },
+        { "label": "Regressed", "from": "regressed", "type": "boolean" },
+        { "label": "Events", "from": "event_count", "type": "count" },
+        { "label": "First release", "from": "first_release" },
+        { "label": "Last release", "from": "last_release" },
+        { "label": "First seen", "from": "first_seen", "type": "date" },
+        { "label": "Last seen", "from": "last_seen", "type": "date" },
+        { "label": "Resolved in", "from": "resolved_in_release" },
+        { "label": "Project", "from": "project_id", "type": "number" },
+        { "label": "Fingerprint", "from": "fingerprint", "hidden": true }
+      ],
+      "actions": [
+        { "label": "Resolve", "confirm": true, "set": { "status": "resolved", "regressed": 0 } },
+        { "label": "Ignore", "confirm": true, "set": { "status": "ignored" } }
+      ]
+    },
+    {
+      "id": "crashes-per-release",
+      "title": "Events per release per day",
+      "source": { "type": "d1", "database": "YOUR-D1-DATABASE-ID", "table": "issue_days" },
+      "columns": [
+        { "label": "Day", "from": "day", "type": "date" },
+        { "label": "Issue", "from": "issue_id", "type": "number" },
+        { "label": "Release", "from": "release" },
+        { "label": "Events", "from": "count", "type": "count" }
+      ]
+    },
+    {
+      "id": "crashes-recent",
+      "title": "Recent events",
+      "source": { "type": "d1", "database": "YOUR-D1-DATABASE-ID", "table": "recent_events" },
+      "columns": [
+        { "label": "Received", "from": "received_at", "type": "date" },
+        { "label": "Issue", "from": "issue_id", "type": "number" },
+        { "label": "Title", "from": "title" },
+        { "label": "Release", "from": "release" },
+        { "label": "Platform", "from": "platform" },
+        { "label": "OS", "from": "os" },
+        { "label": "Process", "from": "process_type" },
+        { "label": "State", "from": "state", "type": "enum", "options": ["ok", "pending", "processed", "failed", "unreadable"] },
+        { "label": "Problem", "from": "error" },
+        { "label": "Event id", "from": "id", "hidden": true }
+      ]
+    },
+    {
+      "id": "crashes-pending",
+      "title": "Minidumps waiting to be processed",
+      "source": { "type": "d1", "database": "YOUR-D1-DATABASE-ID", "table": "pending_minidumps" },
+      "columns": [
+        { "label": "Received", "from": "received_at", "type": "date" },
+        { "label": "Release", "from": "release" },
+        { "label": "Process", "from": "process_type" },
+        { "label": "OS", "from": "os" },
+        { "label": "File", "from": "file" },
+        { "label": "Bytes", "from": "size", "type": "number" },
+        { "label": "Issue", "from": "issue_id", "type": "number" },
+        { "label": "Event id", "from": "id", "hidden": true }
+      ]
+    },
+    {
+      "id": "crashes-alerts",
+      "title": "Alerts sent",
+      "source": { "type": "d1", "database": "YOUR-D1-DATABASE-ID", "table": "alerts" },
+      "columns": [
+        { "label": "Created", "from": "created_at", "type": "date" },
+        { "label": "Sent", "from": "sent_at", "type": "date" },
+        { "label": "Issue", "from": "issue_id", "type": "number" },
+        { "label": "Kind", "from": "kind" },
+        { "label": "State", "from": "state", "type": "enum", "options": ["queued", "sending", "sent", "retry", "failed", "digested"] },
+        { "label": "Subject", "from": "subject" },
+        { "label": "Channels", "from": "channels" },
+        { "label": "Problems", "from": "error" },
+        { "label": "Tries", "from": "attempts", "type": "number" },
+        { "label": "Message", "from": "message", "hidden": true }
+      ],
+      "actions": [{ "label": "Try again", "confirm": true, "set": { "state": "retry", "attempts": 0 } }]
+    },
+    {
+      "id": "crashes-usage",
+      "title": "Daily usage (and what was refused)",
+      "source": { "type": "d1", "database": "YOUR-D1-DATABASE-ID", "table": "usage_days" },
+      "columns": [
+        { "label": "Day", "from": "day", "type": "date" },
+        { "label": "Project", "from": "project_id", "type": "number" },
+        { "label": "Received", "from": "accepted", "type": "count" },
+        { "label": "Stored", "from": "stored", "type": "count" },
+        { "label": "Over budget (est.)", "from": "over_budget_est", "type": "count" },
+        { "label": "Rate limited (est.)", "from": "rate_limited_est", "type": "count" },
+        { "label": "Wrong key", "from": "rejected_key", "type": "count" },
+        { "label": "Too large", "from": "rejected_size", "type": "count" },
+        { "label": "Bad compression", "from": "refused_encoding", "type": "count" },
+        { "label": "Unreadable", "from": "unreadable", "type": "count" },
+        { "label": "Not collected", "from": "discarded", "type": "count" },
+        { "label": "Minidumps not kept", "from": "dumps_not_kept", "type": "count" },
+        { "label": "R2 bytes", "from": "r2_bytes", "type": "number" }
+      ]
+    },
+    {
+      "id": "crashes-budget",
+      "title": "Daily budget",
+      "source": { "type": "d1", "database": "YOUR-D1-DATABASE-ID", "table": "budget_days" },
+      "columns": [
+        { "label": "Day", "from": "day", "type": "date" },
+        { "label": "Stored events", "from": "stored", "type": "count" },
+        { "label": "R2 bytes", "from": "r2_bytes", "type": "number" },
+        { "label": "Full", "from": "full", "type": "boolean" }
+      ]
+    },
+    {
+      "id": "crashes-not-collected",
+      "title": "Sentry items not collected",
+      "source": { "type": "d1", "database": "YOUR-D1-DATABASE-ID", "table": "discarded_days" },
+      "columns": [
+        { "label": "Day", "from": "day", "type": "date" },
+        { "label": "Project", "from": "project_id", "type": "number" },
+        { "label": "Item type", "from": "item_type" },
+        { "label": "Count", "from": "count", "type": "count" }
+      ]
+    },
+    {
+      "id": "crashes-projects",
+      "title": "Projects",
+      "source": { "type": "d1", "database": "YOUR-D1-DATABASE-ID", "table": "projects" },
+      "columns": [
+        { "label": "Project", "from": "id", "type": "number" },
+        { "label": "Name", "from": "name" },
+        { "label": "On", "from": "active", "type": "boolean", "editable": true },
+        { "label": "Sample rate", "from": "sample_rate", "type": "number", "editable": true },
+        { "label": "Created", "from": "created_at", "type": "date" },
+        { "label": "Public key", "from": "public_key", "hidden": true }
+      ]
+    }
+  ]
+}

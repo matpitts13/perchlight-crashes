@@ -2,7 +2,7 @@
 
 **Version:** 0.1
 **Date:** 2026-11-10
-**Status:** Draft
+**Status:** Approved (2026-11-10). Built as v0.1; see [Open questions](#open-questions) for the answers and [What the build found](#what-the-build-found) for what changed.
 
 ## Summary
 
@@ -65,13 +65,13 @@ Crash reporting is usually a monthly subscription (Sentry, BugSplat, Backtrace, 
 
 ### Should have
 
-- **A read-only issue page** at `/` behind HTTP Basic auth (`STATUS_PASSWORD`). It lists issues and shows one issue's latest stack trace, breadcrumbs and extra data. A stack trace is hard to read in a table, so this is close to a must-have. It's listed here only so v0.1 can ship on CLI plus Perchlight screens if time is short.
 - **perchlight-updates integration** (see [Integration with perchlight-updates](#integration-with-perchlight-updates)): an optional second D1 binding to read the updates server's `releases` table and show each release's channel and rollout % beside its crash counts.
-- **Crash-free sessions per release** (`SESSIONS=on`, off by default): one counter upsert per session envelope. It's off by default because sessions cost one request per app start.
+- **Crash-free sessions per release** (`SESSIONS=on`, off by default): one counter upsert per session envelope. It's off by default because sessions cost one request per app start. *Not in v0.1 (open question 1): sessions are counted and discarded like the other item types.*
 - Example setups for Electron (`crashReporter` alone, and `@sentry/electron`), Tauri (`sentry` crate), Godot (`sentry-godot`) and Unity (`sentry-unity`, and `Application.logMessageReceived` with the JSON format).
 
 ### Out of scope (v0.1)
 
+- **A read-only issue page** at `/` (was a Should have). The CLI's `show` and the Perchlight desktop app's screens cover it (open question 5). Later, if wanted.
 - **Symbolication inside the Worker.** It's too heavy for 10 ms of CPU (see below).
 - Performance monitoring, tracing, session replay, profiling and logs. Those item types are refused politely, as described above.
 - Uploading symbols to the server, and a symbol server.
@@ -317,19 +317,36 @@ D1 storage at the worst case is over the free 5 GB. So events keep at most 64 KB
 
 ## Open questions
 
-1. **Sentry compatibility scope:** v0.1 takes Sentry error events and minidump attachments and refuses every other item type for 24 hours at a time. Is that right, or should sessions (crash-free rate per release) be in v0.1 despite costing a request per app start?
-2. **Minidumps and R2:** v0.1 stores minidumps (R2, so a card on file) and processes them with a local CLI that needs `cargo install minidump-stackwalk`. Is that acceptable? Or should v0.1 be events only, with minidumps in v0.2?
-3. **Default budgets:** 2,000 stored events a day, 100 MB of R2 a day, an 8 GB R2 cap, and retention of 30 days (minidumps) and 90 days (events). OK?
-4. **perchlight-updates link:** read its D1 directly through an optional binding (proposed), or not link them in v0.1?
-5. **Issue page:** in v0.1 (Should have), or is CLI `show` plus Perchlight screens enough?
-6. **First real user:** is Ravenburst (Electron) the app to try it on, as with perchlight-updates?
-7. **To confirm during the build (free):**
-   - whether the Rate Limiting binding is available on Workers Free (its docs don't say; if not, a D1-free fallback: a per-isolate in-memory limiter plus the daily budget);
-   - Crashpad's field order and whether it uses chunked uploads;
-   - which Sentry desktop SDKs compress envelopes, and how;
-   - whether Workers pass `Content-Encoding: gzip` request bodies through still compressed;
-   - Electron's symbol archives;
-   - whether a free-plan zone gets a WAF rate-limiting rule.
+All answered by the user on 2026-11-10:
+
+1. **Sentry compatibility scope:** resolved. Error events and minidump attachments only; every other item type is counted, discarded and rate-limited for 24 hours. Sessions are not in v0.1.
+2. **Minidumps and R2:** resolved. Minidumps are in v0.1 (R2, plus the local CLI `process` with `minidump-stackwalk`). Events-only must still work when R2 isn't bound, and it does: crash uploads get a counted `507`, Sentry events still count, and an envelope's minidump is counted as not kept.
+3. **Default budgets:** resolved. Kept as proposed: 2,000 stored events a day, 100 MB of R2 a day, an 8 GB R2 cap, minidumps 30 days, events 90 days.
+4. **perchlight-updates link:** resolved. Yes, as an optional `UPDATES_DB` binding; the tool works the same without it.
+5. **Issue page:** resolved. Not in v0.1; moved to Out of scope. The Perchlight desktop screens and CLI `show` cover it.
+6. **First real user:** resolved. Ravenburst, later, as a separate step.
+7. **To confirm during the build (free):** see [What the build found](#what-the-build-found).
+
+## What the build found
+
+Checked on 2026-11-10 with a real Electron 45.2.3 app, `@sentry/node` 11.10.0 and `@sentry/electron` 8.4.0 against `wrangler dev` (Windows 11):
+
+- **Crashpad's field order: confirmed.** Text fields come first, sorted by name, and the minidump is the last part, so reading only the start of the body works. Uploads are **chunked** (`Transfer-Encoding: chunked`, no `Content-Length`) and gzip-compressed. Crashpad also adds `product`, `version` (Electron's version, not the app's) and `guid` to the query string. The app records the response body as the report id (`getUploadedReports()`).
+- **Which SDKs compress: partly confirmed.** `@sentry/node` gzips bodies over 32 KB; `@sentry/electron` sent its minidump envelope gzipped. Neither used br or zstd.
+- **`@sentry/node` 11 sends `span` items, not `transaction`s.** Both are discarded and rate-limited. The SDK honored `X-Sentry-Rate-Limits`: the second span never arrived, and its client report said why.
+- **Gzip bodies arriving still compressed: confirmed under `wrangler dev` only.** Production isn't confirmed. The Worker checks the gzip magic bytes rather than trusting the header, so both cases work, and `GET /api/status` (`gzipBodies`) says which one happened on your deployment.
+- **CPU: measured in V8 (Node 24), not on Cloudflare.** About 0.9 ms per Sentry error event (a 17 KB envelope) and 0.8 ms per gzip Crashpad upload (105 KB), for parsing, scrubbing and fingerprinting. D1 and R2 calls are I/O.
+- **D1 rows, measured in the tests** (index writes included): a repeat error writes 11 rows and reads 15; a new issue writes 24 (with its alert); a new crash upload writes 28; a refusal over budget writes 0 and reads 3.
+- **Rate Limiting binding on Workers Free: not confirmed.** It's left commented out in `wrangler.jsonc` so the Deploy button can't fail on it; the per-isolate fallback plus the daily budget apply.
+- **Not confirmed:** Electron's symbol server with `minidump-stackwalk` (the CLI has `--electron-symbols` for `symbols.electronjs.org`); whether sentry-native's Crashpad backend posts to `/minidump/` or `/envelope/` (both work); a WAF rate-limiting rule on a free zone; the Rust `sentry` crate, `sentry-godot` and `sentry-unity` (no builds here). `minidump-stackwalk`'s `--json` fields were checked against its documented schema, but the real tool wasn't run in this build; the round trip is tested with a stand-in that prints the same JSON.
+
+Changes from the design above:
+
+- Discarded item types are counted in their own table (`discarded_days`) instead of a JSON column in `usage_days`, so the Perchlight screen can show them.
+- Raw bodies are always kept exactly as received (for Crashpad uploads, the whole multipart body) and the CLI takes the minidump out. Each attachment row records where it is inside the raw body.
+- The Crashpad `guid` is used as the install id when the app doesn't set `install_id`. It's stored only as a hash, like every install id.
+- Sentry's `server_name`, `contexts.device.name` (machine names often contain a person's name) and `user.email` are dropped, as well as the IP address and user name.
+- Over budget, `X-Sentry-Rate-Limits` names every category (an empty list), since everything is refused until midnight anyway.
 
 ## Acceptance criteria
 
