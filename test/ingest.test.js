@@ -24,6 +24,9 @@ describe("Electron crashReporter (Crashpad multipart)", () => {
     const [att] = await q("SELECT * FROM attachments WHERE event_id = ?1", r.data);
     expect(att).toMatchObject({ kind: "minidump", container: "multipart", encoding: "", name: "upload_file_minidump" });
     expect(mail.sent).toHaveLength(1); // the new-issue alert, for the pending group
+    // The views the Perchlight screens read.
+    expect(await q("SELECT id, process_type, file FROM pending_minidumps")).toEqual([{ id: r.data, process_type: "browser", file: "upload_file_minidump" }]);
+    expect((await q("SELECT state FROM recent_events"))[0].state).toBe("pending");
   });
 
   it("gzip (Electron's default): the raw body is kept compressed, fields are read from its start", async () => {
