@@ -331,8 +331,10 @@ async function listMinidumps(request, env) {
  * "couldn't process" into wherever their frames group.
  */
 async function retryFailed(request, env) {
-  const body = (await readJson(request)) ?? {};
-  const project = body.project === undefined ? null : Number(body.project);
+  const body = await readJson(request);
+  if (!body) return fail(400, "Send a JSON body: {} or { project }.");
+  if (body.project !== undefined && !(Number.isSafeInteger(body.project) && body.project > 0)) return fail(400, "project: a project id (a positive whole number), or leave it out.");
+  const project = body.project ?? null;
   const res = await env.DB.prepare(
     `UPDATE events SET state = 'pending', error = NULL
      WHERE id IN (SELECT id FROM events WHERE state = 'failed' AND raw_key IS NOT NULL AND (?1 IS NULL OR project_id = ?1) ORDER BY received_at LIMIT 200)`,

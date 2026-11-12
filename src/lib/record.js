@@ -118,7 +118,7 @@ export async function recordReport(env, ctx, { project, report: unscrubbed, cfg,
     rawKept = false;
   }
   // A "raw" attachment is a large envelope, which nearly always carries a minidump.
-  const carriesDump = (r) => r.attachments.some((a) => a.kind === "minidump" || a.kind === "raw");
+  const carriesDump = (r) => r.attachments.some((a) => a.kind === "minidump" || (a.kind === "raw" && a.container === "envelope"));
   const dumpNotKept = Boolean(raw) && !rawKept && carriesDump(raw);
 
   const group = await groupOf(report, rules);
@@ -194,7 +194,10 @@ export async function recordReport(env, ctx, { project, report: unscrubbed, cfg,
     !project.budget_full &&
     issue.day_count <= cfg.eventsPerIssuePerDay &&
     (issue.day_count <= ALWAYS_STORE || sampleRate >= 1 || Math.random() < sampleRate);
-  let state = report.kind === "native-pending" || report.forcePending ? "pending" : report.kind === "unreadable" ? "unreadable" : report.kind === "native-failed" ? "failed" : "ok";
+  // Pending only if the CLI will have something to read: without the raw body
+  // (no R2, or the R2 cap), a partly read envelope's event is stored as it is.
+  if (report.forcePending && !rawKept) report.extra = { ...report.extra, partialEnvelope: "rest not kept" };
+  let state = report.kind === "native-pending" || (report.forcePending && rawKept) ? "pending" : report.kind === "unreadable" ? "unreadable" : report.kind === "native-failed" ? "failed" : "ok";
   if (!stored && raw && rawKept && carriesDump(raw)) {
     // Counted on its issue, but over the per-issue cap, sampled out or over budget: the dump isn't kept.
     try {

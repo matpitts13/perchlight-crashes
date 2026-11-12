@@ -83,7 +83,9 @@ export async function expireEvents(env, cfg, now, { cutoff, limit = EVENT_BATCH 
     env.DB.prepare(`DELETE FROM attachments WHERE event_id IN (${pick})`).bind(before, limit),
     env.DB.prepare(`DELETE FROM events WHERE id IN (${pick})`).bind(before, limit),
     // Claimed event ids: SDKs resend within minutes, so 2 days is plenty.
-    env.DB.prepare("DELETE FROM seen_events WHERE id IN (SELECT id FROM seen_events WHERE created_at < ?1 ORDER BY created_at LIMIT 2000)").bind(seenBefore),
+    // Up to 10,000 an hour (240,000 a day): more than the 100,000 requests a day
+    // Workers Free allows can claim. It reads only expired rows.
+    env.DB.prepare("DELETE FROM seen_events WHERE id IN (SELECT id FROM seen_events WHERE created_at < ?1 ORDER BY created_at LIMIT 10000)").bind(seenBefore),
   ]);
   return { deleted: del.meta.changes ?? 0 };
 }

@@ -51,8 +51,10 @@ describe("footprint per report", () => {
     await sendEvent(p, sentryEvent({ user: { id: "d" } }), { envOverrides: { DB: m.DB, REFUSAL_SAMPLE: "100" } });
     const refused = { ...m.t };
     console.log(`D1 rows per report: new issue ${JSON.stringify(first)}, repeat ${JSON.stringify(repeat)}, crash upload ${JSON.stringify(crash)}, over budget ${JSON.stringify(refused)}`);
-    // Stored repeat event: the SDD estimated about 10 rows written.
+    // Stored repeat Sentry event (the README says 14, including the event_id claim).
     expect(repeat.written).toBeLessThanOrEqual(14);
+    expect(first.written).toBeLessThanOrEqual(30);
+    expect(crash.written).toBeLessThanOrEqual(32);
     // Over budget: reads only (the 1-in-100 sampled counter aside).
     expect(refused.written).toBeLessThanOrEqual(1);
   });

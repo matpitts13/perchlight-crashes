@@ -5,6 +5,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -181,4 +182,50 @@ test("a misconfigured --stackwalk stops the run without failing anything; --retr
   assert.equal(run.code, 0, run.out);
   assert.match(run.out, /failed report\(s\) are pending again/);
   assert.match(run.out, new RegExp(`${id}: EXCEPTION_ACCESS_VIOLATION_WRITE`));
+});
+test("process downloads each report's raw body once, even with several attachments", async () => {
+  const { projects } = await (await fetch(`${base}/api/projects`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+  const p = projects[0];
+  // An event, a minidump, then a log too big to read in the Worker: two attachment rows (the minidump and the unread rest), one raw body.
+  const item = (h, payload) => Buffer.concat([Buffer.from(`${JSON.stringify({ ...h, length: payload.length })}\n`), payload, Buffer.from("\n")]);
+  const ev = { event_id: "ab".repeat(16), platform: "native", release: "5.0.0", level: "fatal" };
+  const env = Buffer.concat([
+    Buffer.from("{}\n"),
+    item({ type: "event" }, Buffer.from(JSON.stringify(ev))),
+    item({ type: "attachment", filename: "m.dmp", attachment_type: "event.minidump" }, Buffer.concat([Buffer.from("MDMP"), Buffer.alloc(64)])),
+    item({ type: "attachment", filename: "big.log" }, Buffer.alloc(6 * 1024 * 1024, 9)),
+  ]);
+  const res = await fetch(`${base}/api/${p.id}/envelope/?sentry_key=${p.public_key}`, { method: "POST", headers: { "Content-Encoding": "gzip" }, body: gzipSync(env) });
+  assert.equal(res.status, 200);
+  const list = await (await fetch(`${base}/api/minidumps`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+  assert.equal(list.pending.find((e) => e.id === ev.event_id).attachments.length, 2);
+
+  // A counting proxy in front of the server.
+  let downloads = 0;
+  const proxy = http.createServer(async (req, out) => {
+    if (req.url.startsWith("/api/attachments/")) downloads++;
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const r = await fetch(`${base}${req.url}`, { method: req.method, headers: { authorization: req.headers.authorization ?? "", "content-type": req.headers["content-type"] ?? "" }, body: chunks.length ? Buffer.concat(chunks) : undefined });
+    // fetch already decoded the body, so its encoding and length headers no longer apply.
+    const headers = Object.fromEntries([...r.headers].filter(([k]) => k !== "content-encoding" && k !== "content-length" && k !== "transfer-encoding"));
+    out.writeHead(r.status, headers);
+    out.end(Buffer.from(await r.arrayBuffer()));
+  });
+  await new Promise((ok) => proxy.listen(0, "127.0.0.1", ok));
+  const fake = path.join(root, "test", "node", "fake-stackwalk.mjs");
+  // Run asynchronously: the proxy lives in this process, so a blocking spawn would deadlock.
+  const r = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [path.join(root, "cli", "perchlight-crashes.mjs"), "process", "--stackwalk", fake], {
+      env: { ...process.env, PERCHLIGHT_CRASHES_URL: `http://127.0.0.1:${proxy.address().port}`, PERCHLIGHT_CRASHES_TOKEN: TOKEN },
+    });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    child.on("close", (code) => resolve({ code, out }));
+  });
+  proxy.close();
+  assert.equal(r.code, 0, `${r.out}`);
+  assert.match(r.out, new RegExp(`${ev.event_id}: EXCEPTION_ACCESS_VIOLATION_WRITE`));
+  assert.equal(downloads, 1);
 });

@@ -339,3 +339,44 @@ describe("re-review", () => {
     expect((await q("SELECT event_count FROM issues WHERE kind = 'native-failed'"))[0].event_count).toBe(0);
   });
 });
+describe("final review", () => {
+  const partlyRead = async () =>
+    gzip(
+      envelope({}, [
+        { type: "event", payload: sentryEvent({ exception: undefined, release: "9.3.0" }) },
+        { type: "attachment", payload: fakeDump(6 * 1024 * 1024, 7), header: { filename: "big.log" } },
+        { type: "attachment", payload: fakeDump(512), header: { filename: "m.dmp", attachment_type: "event.minidump" } },
+      ]),
+    );
+
+  it("1. without R2, a partly read envelope's event is stored as ok, not stuck pending", async () => {
+    const p = await newProject();
+    expect((await sendEnvelope(p, null, { rawBody: await partlyRead(), encoding: "gzip", envOverrides: { DUMPS: undefined } })).status).toBe(200);
+    const [ev] = await q("SELECT state, raw_key, extra FROM events");
+    expect(ev.state).toBe("ok");
+    expect(ev.raw_key).toBe(null);
+    expect(JSON.parse(ev.extra).partialEnvelope).toBe("rest not kept");
+  });
+
+  it("2. an unreadable body that can't be kept isn't counted as a minidump", async () => {
+    const p = await newProject();
+    const res = await call(`/api/${p.id}/envelope/?sentry_key=${p.key}`, { method: "POST", body: "not an envelope\n{" }, { R2_CAP_GB: "0" });
+    expect(res.status).toBe(400);
+    expect((await q("SELECT dumps_not_kept, unreadable FROM usage_days"))[0]).toEqual({ dumps_not_kept: 0, unreadable: 1 });
+  });
+
+  it("3. retry refuses a project that isn't a positive whole number", async () => {
+    for (const project of ["abc", -1, 1.5, null]) expect((await api("POST", "minidumps/retry", { project })).status).toBe(400);
+    expect((await api("POST", "minidumps/retry", {})).status).toBe(200);
+  });
+
+  it("4. the hourly job clears expired event-id claims faster than they arrive", async () => {
+    const old = new Date(Date.now() - 3 * 86400000).toISOString();
+    const stmts = [];
+    for (let i = 0; i < 3000; i++) stmts.push(env.DB.prepare("INSERT INTO seen_events (id, token, created_at) VALUES (?1, 't', ?2)").bind(`s${i}`, old));
+    await env.DB.batch(stmts);
+    await env.DB.prepare("INSERT INTO seen_events (id, token, created_at) VALUES ('fresh', 't', ?1)").bind(new Date().toISOString()).run();
+    await cron(new Date());
+    expect(await q("SELECT id FROM seen_events")).toEqual([{ id: "fresh" }]);
+  });
+});

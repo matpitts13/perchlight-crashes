@@ -33,13 +33,13 @@ Nothing, inside the free plans, at the default budget of 2,000 stored reports a 
 |---|---|---|---|---|
 | Worker requests | 1 | about 2,000, plus 24 for the hourly job | 100,000 a day, **shared with your other Workers** | about 2% |
 | CPU | about 0.9 ms (an error event), 0.8 ms (a gzip Electron upload) | | 10 ms a request | |
-| D1 rows written | 11 for a repeat; 27 for a new issue; 32 for a new crash upload | about 22,000 | 100,000 a day | about 22% |
-| D1 rows read | about 17 | about 34,000, plus about 240 for the hourly job, plus screens | 5,000,000 a day | under 1% |
+| D1 rows written | 14 for a repeat Sentry error; 30 for a new issue; 32 for a new crash upload | about 28,000 | 100,000 a day | about 28% |
+| D1 rows read | about 21 | about 42,000, plus about 300 for the hourly job, plus screens | 5,000,000 a day | under 1% |
 | R2 writes (Class A) | 1 per minidump or attachment | at most 2,000 a day | 1,000,000 a month | about 6% |
 | R2 storage | | at most 100 MB a day, kept 30 days; hard cap 8 GB | 10 GB | at most 80% |
 | D1 storage | 10-80 KB per stored event | about 1.8 GB at 10 KB events over 90 days | 5 GB | capped at 4 GB |
 
-The D1 numbers were measured in the test suite; the CPU numbers in Node's V8 (the engine Workers use), not on Cloudflare. A refusal (a wrong key, too large, unsupported compression, over budget, rate limited) costs one D1 read for the key check, and nothing is inflated or parsed before it. Refusals are counted exactly the first time of each kind per day for each real project (all unknown project ids share one count), per Worker instance, then 1 in 100 with weight 100, so those counters are estimates. The hourly job reads about 10 rows and makes under 10 subrequests a run, however many events are stored (measured in the tests), and never more than 45 subrequests (Free allows 50); what doesn't fit waits for the next run.
+The D1 numbers were measured in the test suite; the CPU numbers in Node's V8 (the engine Workers use), not on Cloudflare. A refusal (a wrong key, too large, unsupported compression, over budget, rate limited) costs one D1 read for the key check, and nothing is inflated or parsed before it. Refusals are counted exactly the first time of each kind per day for each real project (all unknown project ids share one count), per Worker instance, then 1 in 100 with weight 100, so those counters are estimates. The hourly job reads about 12 rows and makes under 10 subrequests a run, however many events are stored (measured in the tests), and never more than 45 subrequests (Free allows 50); what doesn't fit waits for the next run.
 
 **R2 needs a payment method on file** before Cloudflare lets you turn it on, even though staying inside the free tier costs nothing. Without R2, delete the `r2_buckets` block in `wrangler.jsonc`: errors still work, and minidump uploads are refused with a counted `507`.
 
@@ -203,7 +203,7 @@ Then `show` lists each release's channel, state and rollout, and alerts say, for
 
 ## Tested, and not tested
 
-- `npm test`: 107 tests: 103 against a local D1 and R2, and 4 that run the command-line tool against `wrangler dev`. They cover:
+- `npm test`: 112 tests: 107 against a local D1 and R2, and 5 that run the command-line tool against `wrangler dev`. They cover:
   - Crashpad multipart (plain and gzip, fields before the minidump, Sentry's `sentry[...]` fields, no release), Sentry envelopes (with and without item lengths; auth by header, query string and envelope `dsn`; gzip and deflate; br and zstd refused with `415`), the store endpoint, the JSON format, a path prefix
   - stack-text parsers (V8, Rust panics, .NET/Unity, Godot), fingerprints and message normalization, semver and non-semver release order
   - 50 identical errors making 1 issue and 1 alert; 6 concurrent reports for a new issue making 1 alert; resolve / older release / newer release; merge; ignore

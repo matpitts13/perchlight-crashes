@@ -327,11 +327,11 @@ async function processPending(cfg, values) {
       try {
         let minidump = null;
         let event = null;
-        for (const att of ev.attachments) {
-          const got = await fetchAttachment(cfg, att);
-          minidump ??= got.minidump;
-          event ??= got.event;
-        }
+        // Every attachment of a report is inside the same raw body: download it once.
+        const att = ev.attachments.find((a) => a.kind === "minidump") ?? ev.attachments[0];
+        const got = await fetchAttachment(cfg, att);
+        minidump = got.minidump;
+        event = got.event;
         if (minidump) {
           const file = path.join(work, `${ev.id}.dmp`);
           await writeFile(file, minidump);
