@@ -336,7 +336,7 @@ Checked on 2026-11-10 with a real Electron 45.2.3 app, `@sentry/node` 11.10.0 an
 - **`@sentry/node` 11 sends `span` items, not `transaction`s.** Both are discarded and rate-limited. The SDK honored `X-Sentry-Rate-Limits`: the second span never arrived, and its client report said why.
 - **Gzip bodies arriving still compressed: confirmed under `wrangler dev` only.** Production isn't confirmed. The Worker checks the gzip magic bytes rather than trusting the header, so both cases work, and `GET /api/status` (`gzipBodies`) says which one happened on your deployment.
 - **CPU: measured in V8 (Node 24), not on Cloudflare.** About 0.9 ms per Sentry error event (a 17 KB envelope) and 0.8 ms per gzip Crashpad upload (105 KB), for parsing, scrubbing and fingerprinting. D1 and R2 calls are I/O.
-- **D1 rows, measured in the tests** (index writes included): a repeat error writes 11 rows and reads 15; a new issue writes 24 (with its alert); a new crash upload writes 28; a refusal over budget writes 0 and reads 3.
+- **D1 rows, measured in the tests** (index writes included): a repeat error writes 11 rows and reads 17; a new issue writes 27 (with its alert); a new crash upload writes 32; a refusal reads about 3 and writes only the first of its kind per day, then 1 in 100. The hourly job reads about 10 rows a run however many events are stored (partial index `events_raw`, migration 0002), and stays under 45 subrequests.
 - **Rate Limiting binding on Workers Free: not confirmed.** It's left commented out in `wrangler.jsonc` so the Deploy button can't fail on it; the per-isolate fallback plus the daily budget apply.
 - **Not confirmed:** Electron's symbol server with `minidump-stackwalk` (the CLI has `--electron-symbols` for `symbols.electronjs.org`); whether sentry-native's Crashpad backend posts to `/minidump/` or `/envelope/` (both work); a WAF rate-limiting rule on a free zone; the Rust `sentry` crate, `sentry-godot` and `sentry-unity` (no builds here). `minidump-stackwalk`'s `--json` fields were checked against its documented schema, but the real tool wasn't run in this build; the round trip is tested with a stand-in that prints the same JSON.
 
@@ -347,6 +347,7 @@ Changes from the design above:
 - The Crashpad `guid` is used as the install id when the app doesn't set `install_id`. It's stored only as a hash, like every install id.
 - Sentry's `server_name`, `contexts.device.name` (machine names often contain a person's name) and `user.email` are dropped, as well as the IP address and user name.
 - Over budget, `X-Sentry-Rate-Limits` names every category (an empty list), since everything is refused until midnight anyway.
+- After an independent review: the key is checked before any body is inflated or parsed (an envelope's DSN is read from its first line only), and envelopes that inflate past 4 MB are kept raw for the CLI. Wrong keys, size and encoding refusals are sampled like the `429`s (first per kind per day exact, then 1 in 100), so `rejected_key`, `rejected_size` and `refused_encoding` are estimates too. A resent event (same `event_id`) is counted and stored once. Minidumps not stored because of the per-issue cap, sampling or the budget count in `dumps_not_kept`. The hourly job works within a 45-subrequest budget per run.
 
 ## Acceptance criteria
 

@@ -129,42 +129,45 @@ export async function issueAlertText(env, { project, issue, kind, report }) {
   return { subject, message: lines.join("\n") };
 }
 
+/** A send costs at most this many subrequests: 4 D1 queries plus email and webhook. */
+export const SEND_COST = 6;
+
 /**
  * The hourly run: retries, then queued alerts (over last hour's allowance)
- * as one digest.
+ * as one digest. room() says how many subrequests this run may still make
+ * (the Free plan allows 50 per invocation); what doesn't fit waits for the
+ * next run, and out.deferred says how much.
  */
-export async function processAlerts(env, cfg, { now = new Date(), fetchImpl = fetch } = {}) {
-  const out = { retried: 0, digest: 0, sent: 0 };
+export async function processAlerts(env, cfg, { now = new Date(), fetchImpl = fetch, room = () => Infinity } = {}) {
+  const out = { retried: 0, digest: 0, sent: 0, deferred: 0 };
   const stale = new Date(now.getTime() - STALE_MS).toISOString();
   const { results: retry } = await env.DB.prepare(
     "SELECT id FROM alerts WHERE state = 'retry' OR (state = 'sending' AND sent_at < ?1) ORDER BY id LIMIT 20",
   )
     .bind(stale)
     .all();
+  // Keep enough for the digest (about 6 queries plus a send).
+  const DIGEST_RESERVE = 6 + SEND_COST;
   for (const r of retry) {
+    if (room() < SEND_COST + DIGEST_RESERVE) {
+      out.deferred++;
+      continue;
+    }
     out.retried++;
     if ((await trySend(env, cfg, r.id, { now, fetchImpl })) === "sent") out.sent++;
   }
+  if (room() < DIGEST_RESERVE) return out;
 
-  const { results: queued } = await env.DB.prepare(
-    "SELECT id, subject FROM alerts WHERE state = 'queued' AND created_at < ?1 ORDER BY id LIMIT 200",
-  )
-    .bind(now.toISOString())
-    .all();
+  const [{ results: queued }, { results: total }] = await env.DB.batch([
+    env.DB.prepare("SELECT id, subject FROM alerts WHERE state = 'queued' AND created_at < ?1 ORDER BY id LIMIT 90").bind(now.toISOString()),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM alerts WHERE state = 'queued'"),
+  ]);
   if (queued.length === 1) {
     if ((await trySend(env, cfg, queued[0].id, { now, fetchImpl })) === "sent") out.sent++;
   } else if (queued.length > 1) {
-    const ids = queued.map((q) => q.id);
-    for (let i = 0; i < ids.length; i += 90) {
-      const part = ids.slice(i, i + 90);
-      await env.DB.prepare(`UPDATE alerts SET state = 'digested', sent_at = ?1 WHERE state = 'queued' AND id IN (${part.map((_, j) => `?${j + 2}`).join(", ")})`)
-        .bind(now.toISOString(), ...part)
-        .run();
-    }
+    const left = Math.max(0, (total[0]?.n ?? 0) - queued.length);
     const shown = queued.slice(0, 20).map((q) => `- ${q.subject}`);
     const more = queued.length > 20 ? [`- and ${queued.length - 20} more`] : [];
-    const { results: extra } = await env.DB.prepare("SELECT COUNT(*) AS n FROM alerts WHERE state = 'queued'").all();
-    const left = extra[0]?.n ?? 0;
     const message = [
       `${queued.length} alerts were held back because more than ${cfg.alertsPerHour} came in an hour:`,
       "",
@@ -174,16 +177,21 @@ export async function processAlerts(env, cfg, { now = new Date(), fetchImpl = fe
       "",
       "List them all: perchlight-crashes issues",
     ].join("\n");
-    const q = await queueAlert(env, null, cfg, {
-      issueId: 0,
-      kind: `digest:${now.toISOString().slice(0, 13)}`,
-      subject: `${queued.length} new crash and error alerts`,
-      message,
-      now,
-      fetchImpl,
-      ignoreCap: true,
-    });
-    if (q.queued) out.digest = queued.length;
+    // The digest row first (its kind is unique to this moment), then mark the
+    // alerts it carries, then send. If the digest row can't be made, nothing
+    // is marked, and the next run tries again.
+    const ins = await env.DB.prepare(
+      "INSERT OR IGNORE INTO alerts (issue_id, kind, subject, message, created_at) VALUES (0, ?1, ?2, ?3, ?4)",
+    )
+      .bind(`digest:${now.toISOString()}`, `${queued.length} new crash and error alerts`, message.slice(0, 20000), now.toISOString())
+      .run();
+    if (!ins.meta.changes) return out;
+    const ids = queued.map((q) => q.id);
+    await env.DB.prepare(`UPDATE alerts SET state = 'digested', sent_at = ?1 WHERE state = 'queued' AND id IN (${ids.map((_, j) => `?${j + 2}`).join(", ")})`)
+      .bind(now.toISOString(), ...ids)
+      .run();
+    out.digest = queued.length;
+    if ((await trySend(env, cfg, ins.meta.last_row_id, { now, fetchImpl, ignoreCap: true })) === "sent") out.sent++;
   }
   return out;
 }

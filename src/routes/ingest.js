@@ -1,6 +1,8 @@
 // The public ingest routes. Anyone can send here (the key ships inside the
-// app), so every refusal is cheap: over budget or rate limited costs D1 reads
-// only, plus 1 sampled counter write in 100.
+// app), so every refusal is cheap: the key is checked (one D1 read) before
+// anything is inflated or parsed, and refusals (wrong key, too large, bad
+// compression, over budget, rate limited) write to the counters only the
+// first time per kind per day in each Worker instance, then 1 time in 100.
 //
 //   POST /api/<project>/minidump/   Electron crashReporter (Crashpad), Sentry's minidump endpoint
 //   POST /api/<project>/envelope/   Sentry SDKs
@@ -22,6 +24,9 @@ const JSON_REPORT_MAX = 256 * KB;
 const EVENT_ITEM_MAX = 1024 * KB; // Sentry's own limit for one event item
 const EVENT_INLINE_MAX = 256 * KB; // larger events are stored raw and processed by the CLI
 const UNREADABLE_KEEP = 64 * KB;
+const ENVELOPE_INFLATE_MAX = 4 * 1024 * KB; // larger inflated envelopes are kept raw for the CLI
+const HEADER_PEEK_MAX = 64 * KB;
+const ENVELOPE_PREFIX_MAX = 1024 * KB; // how much of an oversize envelope is read
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -102,19 +107,31 @@ async function parseMinidump(request, bytes, label, cfg) {
 async function parseEnvelopeBody(request, bytes, label, cfg) {
   const enc = actualEncoding(label, bytes);
   const contentType = request.headers.get("Content-Type") ?? "application/x-sentry-envelope";
-  if (enc && bytes.length > cfg.inlineDecompressMax) {
-    // Too big to inflate within the CPU limit: keep it as received for the CLI.
-    return {
-      report: { kind: "native-pending", large: true, platform: "native", level: "fatal", frames: [], extra: { largeEnvelope: bytes.length } },
-      raw: { bytes, contentType, encoding: enc, container: "envelope", attachments: [{ name: "envelope", kind: "raw", size: bytes.length, container: "envelope" }] },
-      discarded: {},
-      envelopeHeader: null,
-    };
+  // Too big to inflate within the CPU limit: keep it as received for the CLI.
+  const large = () => ({
+    report: { kind: "native-pending", large: true, platform: "native", level: "fatal", frames: [], extra: { largeEnvelope: bytes.length } },
+    raw: { bytes, contentType, encoding: enc, container: "envelope", attachments: [{ name: "envelope", kind: "raw", size: bytes.length, container: "envelope" }] },
+    discarded: {},
+    envelopeHeader: null,
+  });
+  if (enc && bytes.length > cfg.inlineDecompressMax) return large();
+  let data = bytes;
+  let partial = false;
+  if (enc) {
+    try {
+      data = (await inflate(bytes, enc, { maxOut: ENVELOPE_INFLATE_MAX })).bytes;
+    } catch (err) {
+      if (!(err instanceof BodyError && err.reason === "too-large-inflated")) throw err;
+      // Too big to inflate here (a minidump usually): read only its start, which
+      // holds the header, the event and the attachments' headers. The whole
+      // body is kept as received, and the CLI reads the rest.
+      data = (await inflate(bytes, enc, { maxOut: ENVELOPE_PREFIX_MAX, until: () => false })).bytes;
+      partial = true;
+    }
   }
-  const data = enc ? (await inflate(bytes, enc, { maxOut: 64 * 1024 * 1024 })).bytes : bytes;
   let env;
   try {
-    env = parseEnvelope(data);
+    env = parseEnvelope(data, { partial });
   } catch (err) {
     if (err instanceof EnvelopeError) throw new Unreadable(`bad envelope: ${err.message}`);
     throw err;
@@ -130,21 +147,29 @@ async function parseEnvelopeBody(request, bytes, label, cfg) {
     }
     if (item.type === "event") {
       if (!eventItem) eventItem = { item, index: i };
+      else discarded["event (more than one)"] = (discarded["event (more than one)"] ?? 0) + 1;
       return;
     }
     const isDump = item.header.attachment_type === "event.minidump";
     attachments.push({
       name: String(item.header.filename ?? `attachment-${i}`).slice(0, 200),
       kind: isDump ? "minidump" : /\.(log|txt)$/i.test(String(item.header.filename ?? "")) ? "log" : "other",
-      size: item.end - item.start,
+      size: Number.isSafeInteger(item.header.length) ? item.header.length : item.end - item.start,
       container: "envelope",
       itemIndex: i,
     });
   });
   const hasMinidump = attachments.some((a) => a.kind === "minidump");
   const raw = attachments.length ? { bytes, contentType, encoding: enc, container: "envelope", attachments } : null;
+  if (partial && (!eventItem || eventItem.item.truncated) && !hasMinidump) return large();
+  if (partial && eventItem?.item.truncated) {
+    // The event itself is cut off: the CLI sends it back with the stack trace.
+    return { report: { ...fromCrashpad({}, {}), extra: { largeEnvelope: bytes.length } }, raw: { bytes, contentType, encoding: enc, container: "envelope", attachments }, discarded, envelopeHeader: env.header };
+  }
   if (!eventItem) {
     if (hasMinidump) return { report: fromCrashpad({}, {}), raw, discarded, envelopeHeader: env.header };
+    // Attachments with no event to belong to: counted, not kept.
+    if (attachments.length) discarded["attachment (no event)"] = attachments.length;
     return { report: null, raw: null, discarded, envelopeHeader: env.header };
   }
   const size = eventItem.item.end - eventItem.item.start;
@@ -183,9 +208,26 @@ async function countOnly(env, day, projectId, column, by = 1) {
   }
 }
 
-/** Counts a refusal: exactly, or 1 in n with weight n. */
-async function countSampled(env, day, projectId, column) {
+// Refusals that happen before (or because of) the key check are counted
+// cheaply: the first of each kind per project per day in this Worker instance
+// exactly, so a typo in a DSN still shows up, then 1 in REFUSAL_SAMPLE (100)
+// with weight 100, so a flood costs about 1 D1 write per 100 requests.
+const firstSeen = new Map();
+const FIRST_SEEN_MAX = 2000;
+
+/** Test hook. */
+export function resetRefusalCounters() {
+  firstSeen.clear();
+}
+
+async function countRefusal(env, day, projectId, column) {
   const n = Math.max(1, Number(env.REFUSAL_SAMPLE ?? 100) || 100);
+  const key = `${day}:${projectId}:${column}`;
+  if (!firstSeen.has(key)) {
+    if (firstSeen.size >= FIRST_SEEN_MAX) firstSeen.delete(firstSeen.keys().next().value);
+    firstSeen.set(key, true);
+    return countOnly(env, day, projectId, column, 1);
+  }
   if (n === 1 || sampled(n)) await countOnly(env, day, projectId, column, n);
 }
 
@@ -202,6 +244,20 @@ function noteGzip(env, ctx, bytes, label) {
   ctx.waitUntil(p);
 }
 
+/** Only an envelope's first line (its header, which may carry the DSN), inflating at most 64 KB. */
+async function envelopeHeaderOnly(bytes, label) {
+  const enc = actualEncoding(label, bytes);
+  const head = enc ? (await inflate(bytes, enc, { maxOut: HEADER_PEEK_MAX, until: (s) => s.includes("\n") })).bytes : bytes.subarray(0, HEADER_PEEK_MAX);
+  const text = new TextDecoder().decode(head);
+  const nl = text.indexOf("\n");
+  try {
+    const h = JSON.parse(nl >= 0 ? text.slice(0, nl) : text);
+    return h && typeof h === "object" ? h : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function handleIngest(request, env, ctx, { projectId, endpoint, url }) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
   if (request.method !== "POST") return reply(405, { detail: "Use POST." }, { Allow: "POST, OPTIONS" });
@@ -212,7 +268,7 @@ export async function handleIngest(request, env, ctx, { projectId, endpoint, url
   const isCrashpad = endpoint === "minidump";
   const label = contentEncoding(request);
   if (label && label !== "gzip" && label !== "deflate") {
-    await countOnly(env, day, projectId, "refused_encoding");
+    await countRefusal(env, day, projectId, "refused_encoding");
     return reply(415, { detail: `Content-Encoding ${label} isn't supported; use gzip or deflate.` });
   }
 
@@ -221,8 +277,34 @@ export async function handleIngest(request, env, ctx, { projectId, endpoint, url
     bytes = await readBody(request, endpoint === "report" ? JSON_REPORT_MAX : cfg.maxUploadBytes);
   } catch (err) {
     if (!(err instanceof BodyError)) throw err;
-    await countOnly(env, day, projectId, "rejected_size");
+    await countRefusal(env, day, projectId, "rejected_size");
     return reply(err.status, { detail: err.message });
+  }
+
+  // The key is checked before anything is inflated or parsed. It's in a
+  // header or the query string, or else in an envelope's first line.
+  let peek = null;
+  if (endpoint === "envelope" && !collectAuth(request, url, null).key) {
+    try {
+      peek = await envelopeHeaderOnly(bytes, label);
+    } catch {
+      peek = null;
+    }
+  }
+  const auth = collectAuth(request, url, peek);
+  if (auth.conflict || (auth.dsnProject !== undefined && auth.dsnProject !== projectId)) {
+    await countRefusal(env, day, projectId, "rejected_key");
+    return reply(403, { detail: "The keys (or project ids) in this request don't match." });
+  }
+  const project = await projectAndBudget(env, projectId, day);
+  if (!project || !project.active || !auth.key || auth.key !== project.public_key) {
+    await countRefusal(env, day, projectId, "rejected_key");
+    return reply(403, { detail: !auth.key ? "No key: add ?sentry_key=<public key> or an X-Sentry-Auth header." : "Wrong or switched-off key for this project." });
+  }
+  if (project.budget_full) {
+    await countRefusal(env, day, projectId, "over_budget_est");
+    const wait = secondsToMidnight(now);
+    return reply(429, { detail: "Today's report budget is used up; try again after 00:00 UTC." }, { "Retry-After": String(wait), "X-Sentry-Rate-Limits": stopAllHeader(wait) });
   }
   noteGzip(env, ctx, bytes, label);
 
@@ -239,32 +321,22 @@ export async function handleIngest(request, env, ctx, { projectId, endpoint, url
     if (err instanceof Unreadable) unreadable = err.reason;
     else if (err instanceof BodyError && err.status === 400) unreadable = err.message.slice(0, 120);
     else if (err instanceof BodyError) {
-      await countOnly(env, day, projectId, "rejected_size");
+      await countRefusal(env, day, projectId, "rejected_size");
       return reply(err.status, { detail: err.message });
     } else throw err;
   }
-
-  // Which project, and is the key right? Every source given must agree.
-  const auth = collectAuth(request, url, parsed?.envelopeHeader);
-  if (auth.conflict || (auth.dsnProject !== undefined && auth.dsnProject !== projectId)) {
-    await countOnly(env, day, projectId, "rejected_key");
-    return reply(403, { detail: "The keys (or project ids) in this request don't match." });
+  // A key in the envelope header must also agree with the one we checked.
+  if (parsed?.envelopeHeader) {
+    const full = collectAuth(request, url, parsed.envelopeHeader);
+    if (full.conflict || (full.dsnProject !== undefined && full.dsnProject !== projectId)) {
+      await countRefusal(env, day, projectId, "rejected_key");
+      return reply(403, { detail: "The keys (or project ids) in this request don't match." });
+    }
   }
 
   if (!(await allowReport(env, cfg, projectId, parsed?.report?.installId, ip))) {
-    await countSampled(env, day, projectId, "rate_limited_est");
+    await countRefusal(env, day, projectId, "rate_limited_est");
     return reply(429, { detail: "Too many reports from this install; try again in a minute." }, { "Retry-After": "60", "X-Sentry-Rate-Limits": stopAllHeader(60) });
-  }
-
-  const project = await projectAndBudget(env, projectId, day);
-  if (!project || !project.active || !auth.key || auth.key !== project.public_key) {
-    await countOnly(env, day, projectId, "rejected_key");
-    return reply(403, { detail: !auth.key ? "No key: add ?sentry_key=<public key> or an X-Sentry-Auth header." : "Wrong or switched-off key for this project." });
-  }
-  if (project.budget_full) {
-    await countSampled(env, day, projectId, "over_budget_est");
-    const wait = secondsToMidnight(now);
-    return reply(429, { detail: "Today's report budget is used up; try again after 00:00 UTC." }, { "Retry-After": String(wait), "X-Sentry-Rate-Limits": stopAllHeader(wait) });
   }
 
   if (unreadable) {

@@ -18,7 +18,8 @@ function readLine(bytes, at) {
  * @param {Uint8Array} bytes
  * @returns {{ header: object, items: Array<{ header: object, type: string, start: number, end: number }> }}
  */
-export function parseEnvelope(bytes) {
+/** With { partial: true } the bytes may be only the start of an envelope: the last item may be cut off (truncated: true). */
+export function parseEnvelope(bytes, { partial = false } = {}) {
   const first = readLine(bytes, 0);
   let header;
   try {
@@ -46,7 +47,11 @@ export function parseEnvelope(bytes) {
     let end;
     if (Number.isSafeInteger(ih.length) && ih.length >= 0) {
       end = start + ih.length;
-      if (end > bytes.length) throw new EnvelopeError(`item ${items.length + 1} is shorter than its length says`);
+      if (end > bytes.length) {
+        if (!partial) throw new EnvelopeError(`item ${items.length + 1} is shorter than its length says`);
+        items.push({ header: ih, type: String(ih.type ?? ""), start, end: bytes.length, truncated: true });
+        break;
+      }
       at = bytes[end] === NL ? end + 1 : end;
     } else {
       end = bytes.indexOf(NL, start);

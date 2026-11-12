@@ -2,6 +2,7 @@ import { env, createExecutionContext, waitOnExecutionContext } from "cloudflare:
 import worker from "../src/index.js";
 import { runMaintenance } from "../src/lib/maintenance.js";
 import { resetMemoryLimiter } from "../src/lib/limits.js";
+import { resetRefusalCounters } from "../src/routes/ingest.js";
 
 export const ORIGIN = "https://crashes.test";
 export const TOKEN = "test-admin-token-123";
@@ -154,11 +155,11 @@ export function sentryEvent({ type = "TypeError", value = "Cannot read propertie
   };
 }
 
-export async function sendEnvelope(project, items, { header, query = true, headers = {}, encoding, envOverrides } = {}) {
-  let b = envelope(header ?? { event_id: crypto.randomUUID().replace(/-/g, ""), sent_at: new Date().toISOString() }, items);
+export async function sendEnvelope(project, items, { header, query = true, headers = {}, encoding, envOverrides, rawBody } = {}) {
+  let b = rawBody ?? envelope(header ?? { event_id: crypto.randomUUID().replace(/-/g, ""), sent_at: new Date().toISOString() }, items);
   const h = { "Content-Type": "application/x-sentry-envelope", ...headers };
-  if (encoding === "gzip") b = await gzip(b);
-  if (encoding === "deflate") b = await deflate(b);
+  if (!rawBody && encoding === "gzip") b = await gzip(b);
+  if (!rawBody && encoding === "deflate") b = await deflate(b);
   if (encoding) h["Content-Encoding"] = encoding;
   const q = query ? `?sentry_key=${project.key}&sentry_version=7` : "";
   const res = await call(`/api/${project.id}/envelope/${q}`, { method: "POST", headers: h, body: b }, envOverrides);
@@ -210,6 +211,7 @@ export async function q(sql, ...args) {
 export async function resetAll() {
   mail = fakeEmail();
   resetMemoryLimiter();
+  resetRefusalCounters();
   await env.DB.batch(
     ["issues", "fingerprint_map", "issue_days", "project_releases", "events", "attachments", "alerts", "usage_days", "discarded_days", "budget_days", "state", "projects"].map(
       (t) => env.DB.prepare(`DELETE FROM ${t}`),

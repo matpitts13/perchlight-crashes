@@ -19,19 +19,25 @@ async function r2Total(env) {
 }
 
 /** Deletes raw bodies (minidumps) from R2: expired ones, and the oldest while over R2_CAP_GB. */
-export async function expireRaw(env, cfg, now) {
+export async function expireRaw(env, cfg, now, { room = () => Infinity } = {}) {
   const days = Math.min(cfg.retentionDumpsDays, cfg.retentionEventsDays);
   const cutoff = new Date(now.getTime() - days * DAY_MS).toISOString();
   let deleted = 0;
   let freed = 0;
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < 3 && room() >= 4; round++) {
     let excess = (await r2Total(env)) - cfg.r2CapBytes;
-    const { results: candidates } = await env.DB.prepare(
-      `SELECT id, raw_key, raw_size, received_at FROM events WHERE raw_key IS NOT NULL AND (received_at < ?1 OR ?2 = 1)
-       ORDER BY received_at LIMIT ?3`,
-    )
-      .bind(cutoff, excess > 0 ? 1 : 0, RAW_BATCH)
-      .all();
+    // Both queries read only events that still have a raw body, oldest first
+    // (the partial index events_raw), and stop at the limit or the cutoff.
+    const { results: candidates } =
+      excess > 0
+        ? await env.DB.prepare("SELECT id, raw_key, raw_size, received_at FROM events WHERE raw_key IS NOT NULL ORDER BY received_at LIMIT ?1")
+            .bind(RAW_BATCH)
+            .all()
+        : await env.DB.prepare(
+            "SELECT id, raw_key, raw_size, received_at FROM events WHERE raw_key IS NOT NULL AND received_at < ?1 ORDER BY received_at LIMIT ?2",
+          )
+            .bind(cutoff, RAW_BATCH)
+            .all();
     // Expired ones, plus the oldest others only until we're back under the cap.
     const results = [];
     for (const r of candidates) {
@@ -71,7 +77,7 @@ export async function expireRaw(env, cfg, now) {
 /** Deletes events past RETENTION_EVENTS_DAYS (their raw bodies go first, above). */
 export async function expireEvents(env, cfg, now, { cutoff, limit = EVENT_BATCH } = {}) {
   const before = cutoff ?? new Date(now.getTime() - cfg.retentionEventsDays * DAY_MS).toISOString();
-  const pick = "SELECT id FROM events WHERE received_at < ?1 AND raw_key IS NULL ORDER BY received_at, id LIMIT ?2";
+  const pick = "SELECT id FROM events WHERE received_at < ?1 AND raw_key IS NULL ORDER BY received_at LIMIT ?2";
   const [, del] = await env.DB.batch([
     env.DB.prepare(`DELETE FROM attachments WHERE event_id IN (${pick})`).bind(before, limit),
     env.DB.prepare(`DELETE FROM events WHERE id IN (${pick})`).bind(before, limit),
@@ -81,7 +87,8 @@ export async function expireEvents(env, cfg, now, { cutoff, limit = EVENT_BATCH 
 
 /** Over D1_CAP_GB: delete the oldest events early, and say so (GET /api/status). */
 export async function checkD1(env, cfg, now) {
-  const probe = await env.DB.prepare("SELECT COUNT(*) AS n FROM events").run();
+  // Any statement's meta reports the database size; this one reads no rows.
+  const probe = await env.DB.prepare("SELECT 1").run();
   const size = probe.meta?.size_after;
   if (typeof size !== "number") return { size: null };
   if (size <= cfg.d1CapBytes) {
@@ -111,11 +118,11 @@ export async function maybeSummary(env, cfg, now, fetchImpl) {
     .bind(yday)
     .first();
   const issues = await env.DB.prepare(
-    `SELECT (SELECT COUNT(*) FROM issues WHERE substr(first_seen, 1, 10) = ?1) AS new_issues,
-            (SELECT COUNT(*) FROM alerts WHERE kind LIKE 'regression:%' AND substr(created_at, 1, 10) = ?1) AS regressions,
+    `SELECT (SELECT COUNT(*) FROM issues WHERE first_seen >= ?1 AND first_seen < ?2) AS new_issues,
+            (SELECT COUNT(*) FROM alerts WHERE created_at >= ?1 AND created_at < ?2 AND kind LIKE 'regression:%') AS regressions,
             (SELECT COUNT(*) FROM events WHERE state = 'pending') AS pending`,
   )
-    .bind(yday)
+    .bind(yday, `${yday}T99`)
     .first();
   const lines = [
     `Yesterday (${yday}, UTC):`,
@@ -143,17 +150,49 @@ export async function maybeSummary(env, cfg, now, fetchImpl) {
   });
 }
 
-export async function runMaintenance(env, { now = new Date(), fetchImpl = fetch } = {}) {
+/** Workers Free allows 50 subrequests (D1 queries, R2 and email calls, fetches) per invocation. */
+export const SUBREQUEST_BUDGET = 45;
+
+/** env with every D1, R2, email and fetch call counted. */
+function counted(env, fetchImpl) {
+  const c = { n: 0 };
+  const wrap = (s) => ({
+    __inner: s,
+    bind: (...a) => wrap(s.bind(...a)),
+    run: () => (c.n++, s.run()),
+    all: () => (c.n++, s.all()),
+    first: (col) => (c.n++, col === undefined ? s.first() : s.first(col)),
+  });
+  const countAll = (obj) =>
+    obj &&
+    new Proxy(obj, {
+      get(target, prop) {
+        const v = target[prop];
+        return typeof v === "function" ? (...a) => (c.n++, v.apply(target, a)) : v;
+      },
+    });
+  const DB = { prepare: (sql) => wrap(env.DB.prepare(sql)), batch: (stmts) => (c.n++, env.DB.batch(stmts.map((s) => s.__inner ?? s))) };
+  return { env: { ...env, DB, DUMPS: countAll(env.DUMPS), EMAIL: countAll(env.EMAIL) }, fetch: (...a) => (c.n++, fetchImpl(...a)), c };
+}
+
+export async function runMaintenance(env, { now = new Date(), fetchImpl = fetch, budget = SUBREQUEST_BUDGET } = {}) {
   const cfg = readConfig(env);
+  const { env: e, fetch: f, c } = counted(env, fetchImpl);
+  const room = () => budget - c.n;
   const out = {};
+  // The summary goes before alert retries, so retries can't starve it.
   const steps = [
-    ["raw", () => expireRaw(env, cfg, now)],
-    ["events", () => expireEvents(env, cfg, now)],
-    ["d1", () => checkD1(env, cfg, now)],
-    ["alerts", () => processAlerts(env, cfg, { now, fetchImpl })],
-    ["summary", () => maybeSummary(env, cfg, now, fetchImpl)],
+    ["raw", 12, () => expireRaw(e, cfg, now, { room: () => room() - 30 })],
+    ["events", 1, () => expireEvents(e, cfg, now)],
+    ["d1", 4, () => checkD1(e, cfg, now)],
+    ["summary", 8, () => maybeSummary(e, cfg, now, f)],
+    ["alerts", 3, () => processAlerts(e, cfg, { now, fetchImpl: f, room })],
   ];
-  for (const [name, fn] of steps) {
+  for (const [name, needs, fn] of steps) {
+    if (room() < needs) {
+      out[name] = { deferred: true };
+      continue;
+    }
     try {
       out[name] = await fn();
     } catch (err) {
@@ -161,5 +200,6 @@ export async function runMaintenance(env, { now = new Date(), fetchImpl = fetch 
       console.error(`maintenance ${name}: ${err instanceof Error ? err.stack : String(err)}`);
     }
   }
+  out.subrequests = c.n;
   return out;
 }

@@ -6,7 +6,7 @@
 import { sha256Hex } from "./crypto.js";
 
 const WINDOW_MS = 60_000;
-const MAX_KEYS = 5000;
+export const MAX_KEYS = 5000;
 const windows = new Map();
 
 /** Test hook: forget the in-memory windows. */
@@ -14,10 +14,14 @@ export function resetMemoryLimiter() {
   windows.clear();
 }
 
-function memoryLimit(key, limit, now) {
+/** Exported for tests. Map order is insertion order, so the first key is the oldest window. */
+export function memoryLimit(key, limit, now) {
   const w = windows.get(key);
   if (!w || now - w.start >= WINDOW_MS) {
-    if (windows.size >= MAX_KEYS) windows.clear();
+    windows.delete(key);
+    // Full: forget the oldest windows, never the whole map (that would let a
+    // limited install straight back in).
+    while (windows.size >= MAX_KEYS) windows.delete(windows.keys().next().value);
     windows.set(key, { start: now, count: 1 });
     return true;
   }

@@ -3,7 +3,7 @@
 // a regression.
 
 import { groupOf } from "./group.js";
-import { installHash, newEventId } from "./crypto.js";
+import { installHash, newEventId, randomHex } from "./crypto.js";
 import { makeScrubber } from "./scrub.js";
 import { isNewerThanResolved } from "./release.js";
 import { issueAlertText, queueAlert } from "./alerts.js";
@@ -46,20 +46,28 @@ export async function projectAndBudget(env, projectId, day) {
     .first();
 }
 
-/** Adds to today's counters for a project (project 0 if it doesn't exist). */
-export function usageStatement(env, day, projectId, column, by = 1) {
+/** The statements of one store only act if its event row was the one inserted. */
+const MINE = "EXISTS (SELECT 1 FROM events WHERE id = ?E AND change_token = ?T)";
+
+/**
+ * Adds to today's counters for a project (project 0 if it doesn't exist).
+ * With `guard` ({ eventId, token }), only if that event row was inserted by this request.
+ */
+export function usageStatement(env, day, projectId, column, by = 1, guard = null) {
   if (!/^[a-z_0-9]+$/.test(column)) throw new Error(`bad usage column ${column}`);
-  return env.DB.prepare(
+  const cond = guard ? MINE.replace("?E", "?4").replace("?T", "?5") : "true";
+  const stmt = env.DB.prepare(
     `INSERT INTO usage_days (day, project_id, ${column})
-     SELECT ?1, CASE WHEN EXISTS (SELECT 1 FROM projects WHERE id = ?2) THEN ?2 ELSE 0 END, ?3 WHERE true
+     SELECT ?1, CASE WHEN EXISTS (SELECT 1 FROM projects WHERE id = ?2) THEN ?2 ELSE 0 END, ?3 WHERE ${cond}
      ON CONFLICT (day, project_id) DO UPDATE SET ${column} = ${column} + excluded.${column}`,
-  ).bind(day, projectId, by);
+  );
+  return guard ? stmt.bind(day, projectId, by, guard.eventId, guard.token) : stmt.bind(day, projectId, by);
 }
 
 /** Scrubs a report in place of its strings: frames, message, extra. */
 export function scrubReport(report, project) {
   const s = makeScrubber(jsonArray(project.scrub_patterns));
-  s.learn({ m: report.message, f: report.frames, e: report.extra, t: report.type });
+  s.learn({ m: report.message, f: report.frames, e: report.extra, t: report.type, n: report.native });
   return {
     ...report,
     type: report.type === undefined ? undefined : s.string(String(report.type)),
@@ -68,6 +76,9 @@ export function scrubReport(report, project) {
     extra: s.value(report.extra ?? {}),
     os: report.os === undefined ? undefined : s.string(report.os),
     sdkFingerprint: report.sdkFingerprint ? s.value(report.sdkFingerprint) : undefined,
+    // minidump-stackwalk's module list can hold full paths (C:\Users\<name>\...).
+    native: report.native ? s.value(report.native) : undefined,
+    reason: report.reason === undefined ? undefined : s.string(String(report.reason)),
   };
 }
 
@@ -107,12 +118,18 @@ export async function recordReport(env, ctx, { project, report: unscrubbed, cfg,
   const dumpNotKept = Boolean(raw) && !rawKept && raw.attachments.some((a) => a.kind === "minidump");
 
   const group = await groupOf(report, rules);
+  const eventId = report.eventId ?? newEventId();
   const second = await env.DB.prepare(
     `SELECT (SELECT issue_id FROM fingerprint_map WHERE project_id = ?1 AND fingerprint = ?2) AS mapped,
-            (SELECT first_seen FROM project_releases WHERE project_id = ?1 AND release = ?3) AS release_first_seen`,
+            (SELECT first_seen FROM project_releases WHERE project_id = ?1 AND release = ?3) AS release_first_seen,
+            (SELECT issue_id FROM events WHERE id = ?4) AS seen_issue`,
   )
-    .bind(project.id, group.fingerprint, release)
+    .bind(project.id, group.fingerprint, release, eventId)
     .first();
+  // An SDK resending an event it already sent (same event_id): already counted.
+  if (second?.seen_issue != null) {
+    return { eventId, issueId: second.seen_issue, stored: false, duplicate: true, isNew: false, regression: false, kind: group.kind };
+  }
   const mapped = second?.mapped ?? null;
 
   const relOrNull = release || null;
@@ -162,13 +179,19 @@ export async function recordReport(env, ctx, { project, report: unscrubbed, cfg,
     !project.budget_full &&
     issue.day_count <= cfg.eventsPerIssuePerDay &&
     (issue.day_count <= ALWAYS_STORE || sampleRate >= 1 || Math.random() < sampleRate);
-  const eventId = report.eventId ?? newEventId();
   let state = report.kind === "native-pending" ? "pending" : report.kind === "unreadable" ? "unreadable" : report.kind === "native-failed" ? "failed" : "ok";
+  if (!stored && raw && rawKept && raw.attachments.some((a) => a.kind === "minidump")) {
+    // Counted on its issue, but over the per-issue cap, sampled out or over budget: the dump isn't kept.
+    await usageStatement(env, day, project.id, "dumps_not_kept").run();
+  }
   if (stored) {
     let rawKey = null;
     let rawSize = 0;
+    const token = randomHex(12);
+    const guard = { eventId, token };
     if (raw && rawKept) {
-      rawKey = `raw/${project.id}/${day}/${eventId}`;
+      // A unique key: a concurrent resend of the same event never overwrites the stored one.
+      rawKey = `raw/${project.id}/${day}/${eventId}-${token.slice(0, 8)}`;
       rawSize = raw.bytes.length;
       await env.DUMPS.put(rawKey, raw.bytes, {
         httpMetadata: { contentType: raw.contentType || "application/octet-stream" },
@@ -186,37 +209,46 @@ export async function recordReport(env, ctx, { project, report: unscrubbed, cfg,
     const hash = report.installId ? await installHash(project.id, report.installId) : null;
     const writes = [
       env.DB.prepare(
-        `INSERT OR IGNORE INTO events (id, issue_id, project_id, received_at, release, environment, platform, os, process_type, install_hash, title, exception, extra, raw_key, raw_size, state, error)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)`,
+        `INSERT OR IGNORE INTO events (id, issue_id, project_id, received_at, release, environment, platform, os, process_type, install_hash, title, exception, extra, raw_key, raw_size, state, error, change_token)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)`,
       ).bind(
         eventId, issue.id, project.id, nowIso, release, report.environment ?? null, report.platform ?? null, report.os ?? null,
-        report.processType ?? null, hash, group.title, exception, extra, rawKey, rawSize, state, report.reason ?? null,
+        report.processType ?? null, hash, group.title, exception, extra, rawKey, rawSize, state, report.reason ?? null, token,
       ),
       env.DB.prepare(
-        `INSERT INTO budget_days (day, stored, r2_bytes, full) VALUES (?1, 1, ?2, CASE WHEN 1 >= ?3 OR ?2 >= ?4 THEN 1 ELSE 0 END)
+        `INSERT INTO budget_days (day, stored, r2_bytes, full)
+         SELECT ?1, 1, ?2, CASE WHEN 1 >= ?3 OR ?2 >= ?4 THEN 1 ELSE 0 END WHERE ${MINE.replace("?E", "?5").replace("?T", "?6")}
          ON CONFLICT (day) DO UPDATE SET stored = stored + 1, r2_bytes = r2_bytes + excluded.r2_bytes,
            full = CASE WHEN stored + 1 >= ?3 OR r2_bytes + excluded.r2_bytes >= ?4 THEN 1 ELSE full END`,
-      ).bind(day, rawSize, cfg.dailyEvents, cfg.dailyR2Bytes),
-      usageStatement(env, day, project.id, "stored"),
+      ).bind(day, rawSize, cfg.dailyEvents, cfg.dailyR2Bytes, eventId, token),
+      usageStatement(env, day, project.id, "stored", 1, guard),
     ];
     if (rawKey) {
-      writes.push(usageStatement(env, day, project.id, "r2_bytes", rawSize));
+      writes.push(usageStatement(env, day, project.id, "r2_bytes", rawSize, guard));
       writes.push(
         env.DB.prepare(
-          `INSERT INTO state (key, value) VALUES ('r2_bytes', ?1)
+          `INSERT INTO state (key, value) SELECT 'r2_bytes', ?1 WHERE ${MINE.replace("?E", "?2").replace("?T", "?3")}
            ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + CAST(excluded.value AS INTEGER)`,
-        ).bind(String(rawSize)),
+        ).bind(String(rawSize), eventId, token),
       );
       for (const a of raw.attachments) {
         writes.push(
           env.DB.prepare(
             `INSERT INTO attachments (event_id, name, kind, r2_key, size, container, content_type, encoding, item_index, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
-          ).bind(eventId, a.name, a.kind, rawKey, a.size, a.container, raw.contentType ?? "", raw.encoding ?? "", a.itemIndex ?? null, nowIso),
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE ${MINE.replace("?E", "?1").replace("?T", "?11")}`,
+          ).bind(eventId, a.name, a.kind, rawKey, a.size, a.container, raw.contentType ?? "", raw.encoding ?? "", a.itemIndex ?? null, nowIso, token),
         );
       }
     }
-    await env.DB.batch(writes);
+    let inserted;
+    try {
+      inserted = (await env.DB.batch(writes))[0].meta.changes > 0;
+    } catch (err) {
+      // Don't leave an R2 object no row points at.
+      if (rawKey) await env.DUMPS.delete(rawKey).catch(() => {});
+      throw err;
+    }
+    if (!inserted && rawKey) await env.DUMPS.delete(rawKey).catch(() => {}); // a concurrent resend won
   }
 
   const out = { eventId, issueId: issue.id, stored, isNew: false, regression: false, kind: group.kind };

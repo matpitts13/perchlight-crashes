@@ -33,13 +33,13 @@ Nothing, inside the free plans, at the default budget of 2,000 stored reports a 
 |---|---|---|---|---|
 | Worker requests | 1 | about 2,000, plus 24 for the hourly job | 100,000 a day, **shared with your other Workers** | about 2% |
 | CPU | about 0.9 ms (an error event), 0.8 ms (a gzip Electron upload) | | 10 ms a request | |
-| D1 rows written | 11 for a repeat; 24 for a new issue; 28 for a new crash upload | about 22,000 | 100,000 a day | about 22% |
-| D1 rows read | about 15 | about 30,000, plus screens | 5,000,000 a day | under 1% |
+| D1 rows written | 11 for a repeat; 27 for a new issue; 32 for a new crash upload | about 22,000 | 100,000 a day | about 22% |
+| D1 rows read | about 17 | about 34,000, plus about 240 for the hourly job, plus screens | 5,000,000 a day | under 1% |
 | R2 writes (Class A) | 1 per minidump or attachment | at most 2,000 a day | 1,000,000 a month | about 6% |
 | R2 storage | | at most 100 MB a day, kept 30 days; hard cap 8 GB | 10 GB | at most 80% |
 | D1 storage | 10-80 KB per stored event | about 1.8 GB at 10 KB events over 90 days | 5 GB | capped at 4 GB |
 
-The D1 numbers were measured in the test suite; the CPU numbers in Node's V8 (the engine Workers use), not on Cloudflare. A refusal over budget costs 3 rows read and nothing written (1 refusal in 100 is written to the counters).
+The D1 numbers were measured in the test suite; the CPU numbers in Node's V8 (the engine Workers use), not on Cloudflare. A refusal (a wrong key, too large, unsupported compression, over budget, rate limited) costs one D1 read for the key check, and nothing is inflated or parsed before it. Refusals are counted exactly the first time of each kind per project per day (per Worker instance), then 1 in 100 with weight 100, so those counters are estimates. The hourly job reads about 10 rows and makes under 10 subrequests a run, however many events are stored (measured in the tests), and never more than 45 subrequests (Free allows 50); what doesn't fit waits for the next run.
 
 **R2 needs a payment method on file** before Cloudflare lets you turn it on, even though staying inside the free tier costs nothing. Without R2, delete the `r2_buckets` block in `wrangler.jsonc`: errors still work, and minidump uploads are refused with a counted `507`.
 
@@ -149,7 +149,8 @@ node cli/perchlight-crashes.mjs forget <install-id>       # an erasure request
 ## Limits
 
 - **Size:** uploads over `MAX_UPLOAD_MB` (20) get `413`; JSON reports over 256 KB and Sentry event items over 1 MiB too.
-- **Per install:** 10 reports a minute per install (or per IP without an install id), then `429` with `Retry-After: 60`. Without Cloudflare's Rate Limiting binding this is counted per Worker instance, so it catches a crash loop but isn't exact; the daily budget is the real backstop. The binding is commented out in `wrangler.jsonc` because whether the Free plan offers it isn't confirmed; try uncommenting it.
+- **Per install:** 10 reports a minute per install (or per IP without an install id), then `429` with `Retry-After: 60`. Without Cloudflare's Rate Limiting binding this is counted per Worker instance, so it catches a crash loop but isn't exact. The binding is commented out in `wrangler.jsonc` because whether the Free plan offers it isn't confirmed; try uncommenting it.
+- **One sender can use up the day.** The install id is chosen by the app, so someone who copies your public key out of the app can send a new id with every report, and the per-install limit won't stop them. The daily budget will: they can fill it, after which real reports get `429` until 00:00 UTC (your other Workers aren't affected beyond the requests themselves). If that happens: switch the project off (`project set <id> --active off`) and ship a release with a new project's key, lower `DAILY_EVENTS`, or add a Cloudflare WAF rate-limiting rule on a custom domain.
 - **Per issue:** after 100 stored reports in a day, more are counted only (no stored event, no R2 object). Counts stay exact.
 - **Daily budget:** 2,000 stored reports and 100 MB of R2 a day. Past it, every report gets `429` until 00:00 UTC, and Sentry SDKs stop until then.
 - **Storage caps:** past `R2_CAP_GB` (8) minidumps aren't kept (and are counted), and the hourly job deletes the oldest. Past `D1_CAP_GB` (4) the oldest events are deleted early, and `status` says so.
@@ -202,14 +203,15 @@ Then `show` lists each release's channel, state and rollout, and alerts say, for
 
 ## Tested, and not tested
 
-- `npm test`: 82 tests: 80 against a local D1 and R2, and 2 that run the command-line tool against `wrangler dev`. They cover:
+- `npm test`: 100 tests: 97 against a local D1 and R2, and 3 that run the command-line tool against `wrangler dev`. They cover:
   - Crashpad multipart (plain and gzip, fields before the minidump, Sentry's `sentry[...]` fields, no release), Sentry envelopes (with and without item lengths; auth by header, query string and envelope `dsn`; gzip and deflate; br and zstd refused with `415`), the store endpoint, the JSON format, a path prefix
   - stack-text parsers (V8, Rust panics, .NET/Unity, Godot), fingerprints and message normalization, semver and non-semver release order
   - 50 identical errors making 1 issue and 1 alert; 6 concurrent reports for a new issue making 1 alert; resolve / older release / newer release; merge; ignore
   - claim-then-send alerts: a failed send releases its claim and the hourly job retries (failed after 3 tries); a dead claim recovered once; the hourly cap and digest; webhooks; the daily summary; the perchlight-updates link
   - the per-issue cap, sampling, the daily budget and its `429` (no writes but the counter), the per-install limit (in memory and with a `LIMITER` binding), the R2 and D1 caps, retention, `forget`, scrubbing, events-only mode without R2
   - admin auth, projects, `test-alert`, posting processed results (and `409` for a second or concurrent post), and the CLI's `process` → `show` → `attachment` round trip against `wrangler dev` with a stand-in for `minidump-stackwalk`
-  - D1 rows read and written per report (the numbers above)
+  - D1 rows read and written per report, and per hourly run (the numbers above)
+  - fixes from an independent review: the key checked before anything is inflated (a gzip bomb with a wrong key costs nothing), refusal sampling, at most 10 learned user names per report, scrubbed module paths and failure reasons, no mentions in Discord/Slack, minidumps over the cap counted as not kept, the hourly job's subrequest budget, resent events stored once, no orphaned R2 objects, digests that can't lose alerts, rate-limit eviction, and a `process` run that marks a corrupt report, a gzip bomb (capped at 512 MB inflated) or a hung `minidump-stackwalk` failed and carries on
 - **End-to-end, free and local:** [`e2e/`](e2e) starts `wrangler dev` and runs a real Electron 45 app, `@sentry/node` 11 and `@sentry/electron` 8 against it (`cd e2e && npm install && npm run check`; 14 checks, all passing on 2026-11-10 on Windows 11). It confirmed that Crashpad writes its text fields (sorted by name) before the minidump and uploads chunked and gzip-compressed; that main-process and renderer crashes arrive with the right release and process type; that the app records the server's report id; that `@sentry/node` errors group (including a gzip-compressed one) and that the SDK stops sending spans after the first `X-Sentry-Rate-Limits`; and that `@sentry/electron`'s native crash arrives as a gzip envelope with a minidump attachment.
 - **Not tested here:**
   - the real `minidump-stackwalk` (its JSON fields were checked against its documented schema; `e2e/` runs it if it's installed), and Electron's symbol server with it

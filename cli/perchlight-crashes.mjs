@@ -177,15 +177,29 @@ async function show(cfg, id) {
 
 // ── process ─────────────────────────────────────────────────────────────────
 
+/** A problem with one stored report: it's marked failed and the run goes on. */
+class ItemError extends CliError {}
+
+// A stored body is at most MAX_UPLOAD_MB compressed, but could inflate to
+// anything (a gzip bomb): never inflate more than this.
+const MAX_INFLATE = Number(process.env.PERCHLIGHT_MAX_INFLATE_BYTES) || 512 * 1024 * 1024;
+
 function decode(bytes, encoding) {
   const b = Buffer.from(bytes);
-  if (encoding === "gzip") return new Uint8Array(gunzipSync(b));
-  if (encoding === "deflate" || encoding === "deflate-raw") {
-    try {
-      return new Uint8Array(inflateSync(b));
-    } catch {
-      return new Uint8Array(inflateRawSync(b));
+  const opts = { maxOutputLength: MAX_INFLATE };
+  try {
+    if (encoding === "gzip") return new Uint8Array(gunzipSync(b, opts));
+    if (encoding === "deflate" || encoding === "deflate-raw") {
+      try {
+        return new Uint8Array(inflateSync(b, opts));
+      } catch (err) {
+        if (err?.code === "ERR_BUFFER_TOO_LARGE") throw err;
+        return new Uint8Array(inflateRawSync(b, opts));
+      }
     }
+  } catch (err) {
+    if (err?.code === "ERR_BUFFER_TOO_LARGE") throw new ItemError(`the stored report inflates to more than ${MAX_INFLATE} bytes`);
+    throw new ItemError(`the stored report couldn't be decompressed (${err instanceof Error ? err.message : String(err)})`);
   }
   return bytes;
 }
@@ -193,16 +207,25 @@ function decode(bytes, encoding) {
 /** Downloads an attachment and gets its bytes out of the raw body. */
 async function fetchAttachment(cfg, att) {
   const r = await request(cfg, "GET", `attachments/${att.id}`, undefined, { binary: true });
-  if (!r.bytes) check(r, `Downloading attachment ${att.id}`);
+  if (!r.bytes) {
+    // Gone from R2, deleted, or another per-item problem: not a reason to stop the run.
+    if (r.status >= 400 && r.status < 500 && r.status !== 401) throw new ItemError(`attachment ${att.id}: ${r.data?.error ?? `HTTP ${r.status}`}`);
+    check(r, `Downloading attachment ${att.id}`);
+  }
   const container = r.headers.get("X-Container");
   const body = decode(r.bytes, r.headers.get("X-Encoding") ?? "");
   const out = { container, minidump: null, event: null };
   if (container === "multipart") {
     const boundary = boundaryOf(r.headers.get("X-Original-Content-Type"));
-    if (!boundary) throw new CliError(`Attachment ${att.id}: no multipart boundary recorded.`);
+    if (!boundary) throw new ItemError(`attachment ${att.id}: no multipart boundary recorded`);
     out.minidump = extractFile(body, boundary, decodeURIComponent(r.headers.get("X-Part-Name") ?? "upload_file_minidump"));
   } else if (container === "envelope") {
-    const env = parseEnvelope(body);
+    let env;
+    try {
+      env = parseEnvelope(body);
+    } catch (err) {
+      throw new ItemError(`the stored envelope can't be read (${err instanceof Error ? err.message : String(err)})`);
+    }
     const index = r.headers.get("X-Item-Index");
     env.items.forEach((item, i) => {
       if (item.type === "event" && !out.event) out.event = itemJson(body, item);
@@ -231,13 +254,16 @@ function runStackwalk(values, dumpPath) {
   if (values["electron-symbols"]) urls.push(ELECTRON_SYMBOLS);
   for (const u of urls) args.push("--symbols-url", u);
   args.push(dumpPath);
-  const r = spawnSync(cmd, args, { encoding: "utf8", maxBuffer: 512 * 1024 * 1024, timeout: 10 * 60 * 1000 });
+  const timeout = Number(process.env.PERCHLIGHT_STACKWALK_TIMEOUT_MS) || 10 * 60 * 1000;
+  const r = spawnSync(cmd, args, { encoding: "utf8", maxBuffer: 512 * 1024 * 1024, timeout });
   if (r.error && r.error.code === "ENOENT") {
     throw new CliError(`Can't run ${cmd}. Install it with: cargo install minidump-stackwalk (or pass --stackwalk <path>).`);
   }
+  // Timed out, output too large, not executable...: this report fails, the run goes on.
+  if (r.error) return { failed: `couldn't run minidump-stackwalk: ${r.error.code ?? "error"}` };
   let json;
   try {
-    json = JSON.parse(r.stdout);
+    json = JSON.parse(r.stdout ?? "");
   } catch {
     const why = (r.stderr || r.stdout || `exit code ${r.status}`).trim().split(/\r?\n/).filter(Boolean).pop() ?? "no output";
     return { failed: short(why, 200) };
@@ -283,24 +309,31 @@ async function processPending(cfg, values) {
   let done = 0;
   try {
     for (const ev of pending) {
-      let minidump = null;
-      let event = null;
-      for (const att of ev.attachments) {
-        const got = await fetchAttachment(cfg, att);
-        minidump ??= got.minidump;
-        event ??= got.event;
-      }
       let body;
-      if (minidump) {
-        const file = path.join(work, `${ev.id}.dmp`);
-        await writeFile(file, minidump);
-        body = runStackwalk(values, file);
-        if (event) body.event = event;
-        await rm(file, { force: true });
-      } else if (event) {
-        body = { event };
-      } else {
-        body = { failed: "no minidump or event found in the stored report" };
+      try {
+        let minidump = null;
+        let event = null;
+        for (const att of ev.attachments) {
+          const got = await fetchAttachment(cfg, att);
+          minidump ??= got.minidump;
+          event ??= got.event;
+        }
+        if (minidump) {
+          const file = path.join(work, `${ev.id}.dmp`);
+          await writeFile(file, minidump);
+          body = runStackwalk(values, file);
+          if (event) body.event = event;
+          await rm(file, { force: true });
+        } else if (event) {
+          body = { event };
+        } else {
+          body = { failed: "no minidump or event found in the stored report" };
+        }
+      } catch (err) {
+        // Missing tool, network or auth problems stop the run; anything wrong
+        // with this one report marks it failed (visibly) and moves on.
+        if (err instanceof CliError && !(err instanceof ItemError)) throw err;
+        body = { failed: short(err instanceof Error ? err.message : String(err), 200) };
       }
       const r = await request(cfg, "POST", `events/${encodeURIComponent(ev.id)}/processed`, body);
       if (r.status === 409) {

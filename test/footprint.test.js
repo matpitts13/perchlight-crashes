@@ -1,7 +1,7 @@
 // Measures D1 rows read and written per report (index writes included, as
 // D1 reports them), so the README's footprint numbers stay honest.
 import { describe, it, expect, beforeEach } from "vitest";
-import { env, newProject, resetAll, sendEvent, sentryEvent, sendCrashpad } from "./helpers.js";
+import { env, newProject, resetAll, sendEvent, sentryEvent, sendCrashpad, cron } from "./helpers.js";
 
 beforeEach(resetAll);
 
@@ -55,5 +55,22 @@ describe("footprint per report", () => {
     expect(repeat.written).toBeLessThanOrEqual(14);
     // Over budget: reads only (the 1-in-100 sampled counter aside).
     expect(refused.written).toBeLessThanOrEqual(1);
+  });
+
+  it("the hourly job: a handful of rows read, whatever the number of stored events", async () => {
+    const p = await newProject();
+    const day = (d) => new Date(Date.now() - d * 86400000).toISOString();
+    const stmts = [];
+    for (let i = 0; i < 500; i++) {
+      stmts.push(env.DB.prepare("INSERT INTO events (id, issue_id, project_id, received_at, state) VALUES (?1, 1, ?2, ?3, 'ok')").bind(`e${i}`, p.id, day(i % 89)));
+    }
+    await env.DB.batch(stmts);
+    for (let i = 0; i < 3; i++) await sendCrashpad(p, { install_id: `i${i}` });
+    const m = meter();
+    const out = await cron(new Date(), { DB: m.DB });
+    console.log(`D1 rows per hourly run with 503 stored events: ${JSON.stringify(m.t)}, ${out.subrequests} subrequests`);
+    // 24 runs a day must stay far below D1's free 5 million reads.
+    expect(m.t.read).toBeLessThan(60);
+    expect(out.subrequests).toBeLessThanOrEqual(45);
   });
 });

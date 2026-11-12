@@ -18,13 +18,21 @@ const NOT_NAMES = new Set(["public", "default", "shared", "all users", "~", "run
 export const SECRET_KEY = /pass(word|wd)?|secret|token|authori[sz]ation|cookie|api[_-]?key|private[_-]?key|credential|session[_-]?id|^auth$|^dsn$/i;
 const SECRET_KEY_EXCEPTIONS = /^(tokens?_?count|max_tokens)$/i;
 
+/** At most this many user names are learned per report, so the name pattern stays small. */
+export const MAX_NAMES = 10;
+
+const addTo = (names, n) => {
+  if (names.size < MAX_NAMES && n && n.length >= 2 && n.length <= 64 && !NOT_NAMES.has(n.toLowerCase())) names.add(n);
+};
+
 /** Collects user names found in home paths, so they can be removed elsewhere. */
 function namesIn(s, names) {
+  if (names.size >= MAX_NAMES) return;
   for (const re of [...HOME, ...HOME_END]) {
     re.lastIndex = 0;
     for (const m of s.matchAll(re)) {
-      const n = m[1];
-      if (n && n.length >= 2 && !NOT_NAMES.has(n.toLowerCase())) names.add(n);
+      addTo(names, m[1]);
+      if (names.size >= MAX_NAMES) return;
     }
   }
 }
@@ -79,7 +87,7 @@ export function makeScrubber(extraPatterns = []) {
       }
     },
     addName(n) {
-      if (n && String(n).length >= 2 && !NOT_NAMES.has(String(n).toLowerCase())) names.add(String(n));
+      addTo(names, String(n ?? ""));
       nameRe = names.size ? new RegExp(`(?<![A-Za-z0-9])(?:${[...names].map(escapeRe).join("|")})(?![A-Za-z0-9])`, "g") : null;
     },
     string: str,

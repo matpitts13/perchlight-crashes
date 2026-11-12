@@ -59,9 +59,10 @@ after(() => {
   }
 });
 function cli(...args) {
+  const extraEnv = typeof args[args.length - 1] === "object" ? args.pop() : {};
   const r = spawnSync(process.execPath, [path.join(root, "cli", "perchlight-crashes.mjs"), ...args], {
     encoding: "utf8",
-    env: { ...process.env, PERCHLIGHT_CRASHES_URL: base, PERCHLIGHT_CRASHES_TOKEN: TOKEN },
+    env: { ...process.env, PERCHLIGHT_CRASHES_URL: base, PERCHLIGHT_CRASHES_TOKEN: TOKEN, ...extraEnv },
     timeout: 60_000,
   });
   return { code: r.status, out: `${r.stdout}${r.stderr}` };
@@ -134,4 +135,34 @@ test("a missing minidump-stackwalk is reported, and nothing is marked failed", a
   assert.match(r.out, /cargo install minidump-stackwalk/);
   const list = await (await fetch(`${base}/api/minidumps`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
   assert.equal(list.pending.length, 1);
+});
+
+async function upload(electronUrl, body, contentType) {
+  const res = await fetch(electronUrl, { method: "POST", headers: { "Content-Type": contentType, "Content-Encoding": "gzip" }, body });
+  assert.equal(res.status, 200);
+  return res.text();
+}
+
+test("one bad report never stops a run: corrupt gzip, a gzip bomb and a hung stackwalk each fail on their own", async () => {
+  const { projects } = await (await fetch(`${base}/api/projects`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+  const url = projects[0].electronUrl;
+  const fake = path.join(root, "test", "node", "fake-stackwalk.mjs");
+  // Corrupt: a good start (so the Worker reads its fields) but a cut-off end.
+  const good = crashpadUpload(Buffer.concat([Buffer.from("MDMP"), Buffer.alloc(200_000, 3)]), "3.0.0");
+  const corruptId = await upload(url, good.body.subarray(0, good.body.length - 40), good.contentType);
+  // A bomb: 3 MB of minidump that the CLI is told to refuse past 1 MB.
+  const bomb = crashpadUpload(Buffer.concat([Buffer.from("MDMP"), Buffer.alloc(3_000_000)]), "3.0.1");
+  const bombId = await upload(url, bomb.body, bomb.contentType);
+  const okId = await upload(url, crashpadUpload(Buffer.concat([Buffer.from("MDMP"), Buffer.alloc(100, 1)]), "3.0.2").body, good.contentType.replace(/boundary=.*/, "boundary=----crashpad-cli-test"));
+  const run = cli("process", "--stackwalk", fake, { PERCHLIGHT_MAX_INFLATE_BYTES: String(1024 * 1024) });
+  assert.equal(run.code, 0, run.out);
+  assert.match(run.out, new RegExp(`${corruptId}: Native crash, couldn't process \\(the stored report couldn't be decompressed`));
+  assert.match(run.out, new RegExp(`${bombId}: Native crash, couldn't process \\(the stored report inflates to more than <n> bytes\\)`));
+  assert.match(run.out, new RegExp(`${okId}: EXCEPTION_ACCESS_VIOLATION_WRITE`));
+
+  // A stackwalk that hangs: timed out, marked failed, the run carries on.
+  const hungId = await upload(url, crashpadUpload(Buffer.concat([Buffer.from("MDMP"), Buffer.alloc(100, 2)]), "3.0.3").body, good.contentType);
+  const hung = cli("process", "--stackwalk", fake, { FAKE_STACKWALK_SLEEP_MS: "5000", PERCHLIGHT_STACKWALK_TIMEOUT_MS: "500" });
+  assert.equal(hung.code, 0, hung.out);
+  assert.match(hung.out, new RegExp(`${hungId}: Native crash, couldn't process \\(couldn't run minidump-stackwalk: ETIMEDOUT\\)`));
 });

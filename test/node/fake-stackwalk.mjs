@@ -7,6 +7,8 @@ if (!args.includes("--json")) {
   console.error("expected --json");
   process.exit(2);
 }
+// Hang, to test the CLI's timeout.
+if (process.env.FAKE_STACKWALK_SLEEP_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_STACKWALK_SLEEP_MS));
 const file = args[args.length - 1];
 const bytes = readFileSync(file);
 if (bytes.subarray(0, 4).toString("latin1") !== "MDMP") {

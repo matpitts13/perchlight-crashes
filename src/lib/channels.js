@@ -61,12 +61,21 @@ async function sendEmail(env, email, subject, text) {
   await env.EMAIL.send(new EmailMessage(addressOnly(email.from), addressOnly(email.to), raw));
 }
 
+// Alert text includes crash titles, which anyone with the (public) project key
+// can choose. So webhooks must never turn it into mentions: Discord is told
+// to parse none, and Slack's control characters (<, >, &) are escaped, which
+// is how <!channel>, <!here>, <@user> and links are written there.
+const slackEscape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
 function webhookRequest(webhook, subject, text, urgent) {
   switch (webhook.format) {
     case "discord":
-      return { body: JSON.stringify({ content: `**${subject}**\n${text}`.slice(0, 2000) }), headers: { "Content-Type": "application/json" } };
+      return {
+        body: JSON.stringify({ content: `**${subject}**\n${text}`.slice(0, 2000), allowed_mentions: { parse: [] } }),
+        headers: { "Content-Type": "application/json" },
+      };
     case "slack":
-      return { body: JSON.stringify({ text: `*${subject}*\n${text}`.slice(0, 39000) }), headers: { "Content-Type": "application/json" } };
+      return { body: JSON.stringify({ text: `*${slackEscape(subject)}*\n${slackEscape(text)}`.slice(0, 39000) }), headers: { "Content-Type": "application/json" } };
     case "ntfy":
       return {
         // ntfy turns bodies over 4,096 bytes into attachments; headers must be Latin-1.
