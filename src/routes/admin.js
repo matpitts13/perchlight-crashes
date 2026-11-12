@@ -142,7 +142,12 @@ async function updateProject(request, env, { id }) {
     }
     add(col, JSON.stringify(body[col]));
   }
-  if (!sets.length) return fail(400, "Nothing to change: name, active, sample_rate, in_app_rules or scrub_patterns.");
+  if (body.rotate_key !== undefined) {
+    if (body.rotate_key !== true) return fail(400, "rotate_key: true, or leave it out.");
+    // A new public key: reports with the old one are refused (and counted) from now on.
+    add("public_key", randomHex(16));
+  }
+  if (!sets.length) return fail(400, "Nothing to change: name, active, sample_rate, in_app_rules, scrub_patterns or rotate_key.");
   args.push(Number(id));
   const row = await env.DB.prepare(`UPDATE projects SET ${sets.join(", ")} WHERE id = ?${args.length} RETURNING *`)
     .bind(...args)
@@ -320,6 +325,23 @@ async function listMinidumps(request, env) {
   return json({ ok: true, pending: [...byEvent.values()] });
 }
 
+/**
+ * Puts failed reports whose raw body is still stored back in the queue
+ * (failure is otherwise final). Processing them again moves them out of
+ * "couldn't process" into wherever their frames group.
+ */
+async function retryFailed(request, env) {
+  const body = (await readJson(request)) ?? {};
+  const project = body.project === undefined ? null : Number(body.project);
+  const res = await env.DB.prepare(
+    `UPDATE events SET state = 'pending', error = NULL
+     WHERE id IN (SELECT id FROM events WHERE state = 'failed' AND raw_key IS NOT NULL AND (?1 IS NULL OR project_id = ?1) ORDER BY received_at LIMIT 200)`,
+  )
+    .bind(project)
+    .run();
+  return json({ ok: true, requeued: res.meta.changes ?? 0 });
+}
+
 async function postProcessed(request, env, { id }, ctx) {
   const body = await readJson(request, 4 * 1024 * 1024);
   if (!body) return fail(400, "Send a JSON body: { minidump }, { event } or { failed }.");
@@ -402,6 +424,7 @@ const ROUTES = [
   ["POST", new RegExp(`^events/${V}/processed$`), ["id"], postProcessed],
   ["GET", new RegExp(`^attachments/${N}$`), ["id"], getAttachment],
   ["GET", /^minidumps$/, [], listMinidumps],
+  ["POST", /^minidumps\/retry$/, [], retryFailed],
   ["GET", /^alerts$/, [], listAlerts],
   ["POST", /^test-alert$/, [], testAlert],
   ["POST", /^forget$/, [], forget],

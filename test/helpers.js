@@ -213,7 +213,7 @@ export async function resetAll() {
   resetMemoryLimiter();
   resetRefusalCounters();
   await env.DB.batch(
-    ["issues", "fingerprint_map", "issue_days", "project_releases", "events", "attachments", "alerts", "usage_days", "discarded_days", "budget_days", "state", "projects"].map(
+    ["issues", "fingerprint_map", "issue_days", "project_releases", "events", "attachments", "alerts", "usage_days", "discarded_days", "budget_days", "state", "seen_events", "projects"].map(
       (t) => env.DB.prepare(`DELETE FROM ${t}`),
     ),
   );

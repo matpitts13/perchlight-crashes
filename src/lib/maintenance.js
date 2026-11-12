@@ -78,9 +78,12 @@ export async function expireRaw(env, cfg, now, { room = () => Infinity } = {}) {
 export async function expireEvents(env, cfg, now, { cutoff, limit = EVENT_BATCH } = {}) {
   const before = cutoff ?? new Date(now.getTime() - cfg.retentionEventsDays * DAY_MS).toISOString();
   const pick = "SELECT id FROM events WHERE received_at < ?1 AND raw_key IS NULL ORDER BY received_at LIMIT ?2";
+  const seenBefore = new Date(now.getTime() - 2 * DAY_MS).toISOString();
   const [, del] = await env.DB.batch([
     env.DB.prepare(`DELETE FROM attachments WHERE event_id IN (${pick})`).bind(before, limit),
     env.DB.prepare(`DELETE FROM events WHERE id IN (${pick})`).bind(before, limit),
+    // Claimed event ids: SDKs resend within minutes, so 2 days is plenty.
+    env.DB.prepare("DELETE FROM seen_events WHERE id IN (SELECT id FROM seen_events WHERE created_at < ?1 ORDER BY created_at LIMIT 2000)").bind(seenBefore),
   ]);
   return { deleted: del.meta.changes ?? 0 };
 }

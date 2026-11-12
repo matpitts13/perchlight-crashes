@@ -48,6 +48,8 @@ export async function projectAndBudget(env, projectId, day) {
 
 /** The statements of one store only act if its event row was the one inserted. */
 const MINE = "EXISTS (SELECT 1 FROM events WHERE id = ?E AND change_token = ?T)";
+/** The statements that count an SDK event only act if this request claimed its event_id. */
+const CLAIMED = "EXISTS (SELECT 1 FROM seen_events WHERE id = ?E AND token = ?T)";
 
 /**
  * Adds to today's counters for a project (project 0 if it doesn't exist).
@@ -55,7 +57,7 @@ const MINE = "EXISTS (SELECT 1 FROM events WHERE id = ?E AND change_token = ?T)"
  */
 export function usageStatement(env, day, projectId, column, by = 1, guard = null) {
   if (!/^[a-z_0-9]+$/.test(column)) throw new Error(`bad usage column ${column}`);
-  const cond = guard ? MINE.replace("?E", "?4").replace("?T", "?5") : "true";
+  const cond = guard ? (guard.claim ? CLAIMED : MINE).replace("?E", "?4").replace("?T", "?5") : "true";
   const stmt = env.DB.prepare(
     `INSERT INTO usage_days (day, project_id, ${column})
      SELECT ?1, CASE WHEN EXISTS (SELECT 1 FROM projects WHERE id = ?2) THEN ?2 ELSE 0 END, ?3 WHERE ${cond}
@@ -115,7 +117,9 @@ export async function recordReport(env, ctx, { project, report: unscrubbed, cfg,
   } else if (raw && (!env.DUMPS || (project.r2_total ?? 0) + raw.bytes.length > cfg.r2CapBytes)) {
     rawKept = false;
   }
-  const dumpNotKept = Boolean(raw) && !rawKept && raw.attachments.some((a) => a.kind === "minidump");
+  // A "raw" attachment is a large envelope, which nearly always carries a minidump.
+  const carriesDump = (r) => r.attachments.some((a) => a.kind === "minidump" || a.kind === "raw");
+  const dumpNotKept = Boolean(raw) && !rawKept && carriesDump(raw);
 
   const group = await groupOf(report, rules);
   const eventId = report.eventId ?? newEventId();
@@ -144,34 +148,45 @@ export async function recordReport(env, ctx, { project, report: unscrubbed, cfg,
   const returning = "RETURNING id, status, event_count, day_count, resolved_in_release, resolved_at, title, culprit, kind";
   const sub = (sql, ls, lr, d) => sql.replaceAll("?LS", ls).replaceAll("?LR", lr).replaceAll("?DAY", d);
   const issueArgs = [project.id, group.fingerprint, group.title, group.culprit, group.kind, report.level ?? "error", report.platform ?? "", nowIso, relOrNull, day];
+  // An SDK-chosen event_id is claimed first, in the same batch; every counting
+  // statement only acts if this request's claim won, so two copies of one
+  // event arriving at once are counted once.
+  const claim = report.eventId ? { eventId, token: randomHex(12), claim: true } : null;
+  const cg = (e, t) => (claim ? ` AND ${CLAIMED.replace("?E", e).replace("?T", t)}` : "");
+  const ca = claim ? [claim.eventId, claim.token] : [];
   const issueStmt = mapped
-    ? env.DB.prepare(sub(`UPDATE issues SET ${upsertSet} WHERE id = ?4 ${returning}`, "?1", "?2", "?3")).bind(nowIso, relOrNull, day, mapped)
+    ? env.DB.prepare(sub(`UPDATE issues SET ${upsertSet} WHERE id = ?4${cg("?5", "?6")} ${returning}`, "?1", "?2", "?3")).bind(nowIso, relOrNull, day, mapped, ...ca)
     : env.DB.prepare(
         sub(
           `INSERT INTO issues (project_id, fingerprint, title, culprit, kind, level, platform, first_seen, last_seen, first_release, last_release, event_count, day, day_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?9, 1, ?10, 1)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?9, 1, ?10, 1 WHERE true${cg("?11", "?12")}
          ON CONFLICT (project_id, fingerprint) DO UPDATE SET ${upsertSet}, level = excluded.level
          ${returning}`,
           "?8",
           "?9",
           "?10",
         ),
-      ).bind(...issueArgs);
+      ).bind(...issueArgs, ...ca);
   const stmts = [
     issueStmt,
     env.DB.prepare(
       `INSERT INTO issue_days (issue_id, day, release, count)
-       VALUES (COALESCE(?1, (SELECT id FROM issues WHERE project_id = ?2 AND fingerprint = ?3)), ?4, ?5, 1)
+       SELECT COALESCE(?1, (SELECT id FROM issues WHERE project_id = ?2 AND fingerprint = ?3)), ?4, ?5, 1 WHERE true${cg("?6", "?7")}
        ON CONFLICT (issue_id, day, release) DO UPDATE SET count = count + 1`,
-    ).bind(mapped, project.id, group.fingerprint, day, release),
-    usageStatement(env, day, project.id, report.kind === "unreadable" ? "unreadable" : "accepted"),
+    ).bind(mapped, project.id, group.fingerprint, day, release, ...ca),
+    usageStatement(env, day, project.id, report.kind === "unreadable" ? "unreadable" : "accepted", 1, claim),
   ];
   if (release && !second?.release_first_seen) {
-    stmts.push(env.DB.prepare("INSERT OR IGNORE INTO project_releases (project_id, release, first_seen) VALUES (?1, ?2, ?3)").bind(project.id, release, nowIso));
+    stmts.push(
+      env.DB.prepare(`INSERT OR IGNORE INTO project_releases (project_id, release, first_seen) SELECT ?1, ?2, ?3 WHERE true${cg("?4", "?5")}`).bind(project.id, release, nowIso, ...ca),
+    );
   }
-  if (dumpNotKept) stmts.push(usageStatement(env, day, project.id, "dumps_not_kept"));
+  if (dumpNotKept) stmts.push(usageStatement(env, day, project.id, "dumps_not_kept", 1, claim));
+  if (claim) stmts.unshift(env.DB.prepare("INSERT OR IGNORE INTO seen_events (id, token, created_at) VALUES (?1, ?2, ?3)").bind(claim.eventId, claim.token, nowIso));
   const results = await env.DB.batch(stmts);
-  const issue = results[0].results[0];
+  const issue = results[claim ? 1 : 0].results[0];
+  // Another copy of this event got there first: it's counted already.
+  if (!issue) return { eventId, issueId: null, stored: false, duplicate: true, isNew: false, regression: false, kind: group.kind };
 
   // Store the event? Counting above is exact; storing is capped and sampled.
   const sampleRate = Number(project.sample_rate) || 1;
@@ -179,10 +194,14 @@ export async function recordReport(env, ctx, { project, report: unscrubbed, cfg,
     !project.budget_full &&
     issue.day_count <= cfg.eventsPerIssuePerDay &&
     (issue.day_count <= ALWAYS_STORE || sampleRate >= 1 || Math.random() < sampleRate);
-  let state = report.kind === "native-pending" ? "pending" : report.kind === "unreadable" ? "unreadable" : report.kind === "native-failed" ? "failed" : "ok";
-  if (!stored && raw && rawKept && raw.attachments.some((a) => a.kind === "minidump")) {
+  let state = report.kind === "native-pending" || report.forcePending ? "pending" : report.kind === "unreadable" ? "unreadable" : report.kind === "native-failed" ? "failed" : "ok";
+  if (!stored && raw && rawKept && carriesDump(raw)) {
     // Counted on its issue, but over the per-issue cap, sampled out or over budget: the dump isn't kept.
-    await usageStatement(env, day, project.id, "dumps_not_kept").run();
+    try {
+      await usageStatement(env, day, project.id, "dumps_not_kept").run();
+    } catch (err) {
+      console.error(`usage dumps_not_kept: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   if (stored) {
     let rawKey = null;

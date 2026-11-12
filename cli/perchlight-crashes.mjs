@@ -26,6 +26,7 @@ and PERCHLIGHT_CRASHES_TOKEN (its ADMIN_TOKEN) first. --url overrides the URL.
   project create <name>      A new project: prints its DSN and Electron submitURL
   project list               Projects, with their DSNs
   project set <id>           [--active on|off] [--sample-rate 0.5] [--name <name>]
+                             [--rotate-key] (a new public key: the old one stops working)
   issues                     Unresolved issues, newest first
       --project <id>  --status unresolved|resolved|ignored|all  --limit <n>
   show <issue>               One issue: counts per release and its latest stack trace
@@ -40,6 +41,8 @@ and PERCHLIGHT_CRASHES_TOKEN (its ADMIN_TOKEN) first. --url overrides the URL.
       --electron-symbols     also use Electron's symbol server (${ELECTRON_SYMBOLS})
       --stackwalk <path>     minidump-stackwalk (default: on PATH; cargo install minidump-stackwalk)
       --limit <n>            at most this many (default 50)
+      --retry-failed         first put reports that failed back in the queue
+                             (those whose minidump is still stored)
   attachment <id>            Save an attachment (a minidump, a log)   [--out <file>]
   forget <install-id>        Delete everything stored for an install   [--project <id>]
   test-alert                 Send a test alert through every channel
@@ -59,6 +62,8 @@ const OPTIONS = {
   symbols: { type: "string", multiple: true, default: [] },
   "symbols-url": { type: "string", multiple: true, default: [] },
   "electron-symbols": { type: "boolean", default: false },
+  "retry-failed": { type: "boolean", default: false },
+  "rotate-key": { type: "boolean", default: false },
   stackwalk: { type: "string" },
   out: { type: "string" },
   days: { type: "string", default: "7" },
@@ -208,8 +213,10 @@ function decode(bytes, encoding) {
 async function fetchAttachment(cfg, att) {
   const r = await request(cfg, "GET", `attachments/${att.id}`, undefined, { binary: true });
   if (!r.bytes) {
-    // Gone from R2, deleted, or another per-item problem: not a reason to stop the run.
-    if (r.status >= 400 && r.status < 500 && r.status !== 401) throw new ItemError(`attachment ${att.id}: ${r.data?.error ?? `HTTP ${r.status}`}`);
+    // Gone (deleted, expired, or no longer in R2): only this report fails.
+    // Anything else (auth, 408, 429, 5xx) stops the run, so nothing is marked
+    // failed because of a passing problem.
+    if (r.status === 404 || r.status === 410) throw new ItemError(`attachment ${att.id}: ${r.data?.error ?? `HTTP ${r.status}`}`);
     check(r, `Downloading attachment ${att.id}`);
   }
   const container = r.headers.get("X-Container");
@@ -259,8 +266,11 @@ function runStackwalk(values, dumpPath) {
   if (r.error && r.error.code === "ENOENT") {
     throw new CliError(`Can't run ${cmd}. Install it with: cargo install minidump-stackwalk (or pass --stackwalk <path>).`);
   }
-  // Timed out, output too large, not executable...: this report fails, the run goes on.
-  if (r.error) return { failed: `couldn't run minidump-stackwalk: ${r.error.code ?? "error"}` };
+  // Timed out or too much output: something about this minidump, so it fails
+  // and the run goes on. Any other spawn error (not executable, permissions)
+  // is a setup problem: stop, so every pending report isn't marked failed.
+  if (r.error && (r.error.code === "ETIMEDOUT" || r.error.code === "ENOBUFS")) return { failed: `couldn't run minidump-stackwalk: ${r.error.code}` };
+  if (r.error) throw new CliError(`Can't run ${cmd} (${r.error.code ?? r.error.message}). Check --stackwalk.`);
   let json;
   try {
     json = JSON.parse(r.stdout ?? "");
@@ -303,6 +313,10 @@ async function processPending(cfg, values) {
   const limit = Math.max(1, Math.min(200, Number.parseInt(values.limit ?? "50", 10) || 50));
   const q = new URLSearchParams({ limit: String(limit) });
   if (values.project) q.set("project", values.project);
+  if (values["retry-failed"]) {
+    const d = check(await request(cfg, "POST", "minidumps/retry", values.project ? { project: Number(values.project) } : {}), "Re-queuing failed reports");
+    console.log(`${d.requeued} failed report(s) are pending again.`);
+  }
   const { pending } = check(await request(cfg, "GET", `minidumps?${q}`), "Listing pending minidumps");
   if (!pending.length) return console.log("Nothing to process.");
   const work = await mkdtemp(path.join(os.tmpdir(), "perchlight-crashes-"));
@@ -380,8 +394,11 @@ async function main() {
         if (values.active !== undefined) body.active = ["on", "true", "yes"].includes(values.active);
         if (values["sample-rate"] !== undefined) body.sample_rate = Number(values["sample-rate"]);
         if (values.name !== undefined) body.name = values.name;
+        if (values["rotate-key"]) body.rotate_key = true;
         const d = check(await request(cfg, "PATCH", `projects/${Number(arg)}`, body), "Changing the project");
-        return console.log(`${d.project.id} ${d.project.name}: ${d.project.active ? "on" : "off"}, sample rate ${d.project.sample_rate}`);
+        console.log(`${d.project.id} ${d.project.name}: ${d.project.active ? "on" : "off"}, sample rate ${d.project.sample_rate}`);
+        if (values["rotate-key"]) console.log(`New key. Ship a release with:\n  Sentry DSN:          ${d.dsn}\n  Electron submitURL:  ${d.electronUrl}`);
+        return;
       }
       throw new CliError("project create <name> | project list | project set <id>");
     }

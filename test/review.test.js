@@ -261,3 +261,81 @@ describe("15. the in-memory rate limit evicts the oldest windows", () => {
     expect(memoryLimit("filler-0", 1, t)).toBe(true); // the oldest went instead
   });
 });
+
+describe("re-review", () => {
+  it("1. junk sent to many unknown project ids makes one exact write per kind per day, then 1 in 100", async () => {
+    const p = await newProject();
+    const o = { envOverrides: { REFUSAL_SAMPLE: "100" } };
+    Math.random = () => 0.5;
+    for (let id = 900; id < 930; id++) expect((await sendEvent({ id, key: "nope" }, sentryEvent(), o)).status).toBe(403);
+    expect(await q("SELECT project_id, rejected_key FROM usage_days")).toEqual([{ project_id: 0, rejected_key: 1 }]);
+    // A real project's wrong key still shows up (its own first one is exact).
+    await sendEvent({ ...p, key: "nope" }, sentryEvent(), o);
+    expect((await q("SELECT rejected_key FROM usage_days WHERE project_id = ?1", p.id))[0].rejected_key).toBe(1);
+  });
+
+  it("4. an event, a big log, then a minidump past the part read: pending, and the CLI's result regroups it", async () => {
+    const p = await newProject();
+    const ev = sentryEvent({ exception: undefined, release: "9.2.0" });
+    const body = await gzip(
+      envelope({}, [
+        { type: "event", payload: ev },
+        { type: "attachment", payload: fakeDump(6 * 1024 * 1024, 3), header: { filename: "big.log" } },
+        { type: "attachment", payload: fakeDump(2048), header: { filename: "m.dmp", attachment_type: "event.minidump" } },
+      ]),
+    );
+    expect((await sendEnvelope(p, null, { rawBody: body, encoding: "gzip" })).status).toBe(200);
+    const [row] = await q("SELECT state, release FROM events");
+    expect(row).toEqual({ state: "pending", release: "9.2.0" });
+    const list = await api("GET", "minidumps");
+    expect(list.data.pending[0].attachments.map((a) => a.name)).toContain("envelope (rest not read yet)");
+    const r = await api("POST", `events/${ev.event_id}/processed`, { event: ev, minidump: { crashReason: "SIGSEGV", frames: [{ module: "a.so", function: "f" }] } });
+    expect(r.data.kind).toBe("native");
+  });
+
+  it("5. a large envelope over the per-issue cap counts as a minidump not kept", async () => {
+    const p = await newProject();
+    const body = await gzip(
+      envelope({}, [
+        { type: "attachment", payload: fakeDump(6 * 1024 * 1024, 5), header: { filename: "big.log" } },
+        { type: "attachment", payload: fakeDump(1024), header: { filename: "m.dmp", attachment_type: "event.minidump" } },
+      ]),
+    );
+    const o = { envOverrides: { EVENTS_PER_ISSUE_PER_DAY: "1" } };
+    await sendEnvelope(p, null, { rawBody: body, encoding: "gzip", ...o });
+    await sendEnvelope(p, null, { rawBody: body, encoding: "gzip", ...o });
+    expect((await q("SELECT dumps_not_kept, accepted FROM usage_days"))[0]).toEqual({ dumps_not_kept: 1, accepted: 2 });
+  });
+
+  it("6. copies of one event arriving at the same moment are counted once", async () => {
+    const p = await newProject();
+    const ev = sentryEvent();
+    const results = await Promise.all(Array.from({ length: 5 }, () => sendEvent(p, ev)));
+    expect(results.every((r) => r.status === 200 && r.data.id === ev.event_id)).toBe(true);
+    expect((await q("SELECT event_count FROM issues"))[0].event_count).toBe(1);
+    expect((await q("SELECT accepted, stored FROM usage_days"))[0]).toEqual({ accepted: 1, stored: 1 });
+    expect((await q("SELECT SUM(count) AS n FROM issue_days"))[0].n).toBe(1);
+  });
+
+  it("7. rotating a project's key: the old key is refused, the new one works", async () => {
+    const p = await newProject();
+    const r = await api("PATCH", `projects/${p.id}`, { rotate_key: true });
+    const key = r.data.project.public_key;
+    expect(key).not.toBe(p.key);
+    expect(r.data.dsn).toContain(key);
+    expect((await sendEvent(p)).status).toBe(403);
+    expect((await sendEvent({ ...p, key })).status).toBe(200);
+  });
+
+  it("2. failed reports can be put back in the queue (only those still stored)", async () => {
+    const p = await newProject();
+    const a = await sendCrashpad(p, { install_id: "a" });
+    await api("POST", `events/${a.data}/processed`, { failed: "boom" });
+    const r = await api("POST", "minidumps/retry", {});
+    expect(r.data.requeued).toBe(1);
+    expect((await q("SELECT state FROM events"))[0].state).toBe("pending");
+    const again = await api("POST", `events/${a.data}/processed`, { minidump: { crashReason: "X", frames: [{ module: "m", function: "f" }] } });
+    expect(again.data.kind).toBe("native");
+    expect((await q("SELECT event_count FROM issues WHERE kind = 'native-failed'"))[0].event_count).toBe(0);
+  });
+});

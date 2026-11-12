@@ -166,3 +166,19 @@ test("one bad report never stops a run: corrupt gzip, a gzip bomb and a hung sta
   assert.equal(hung.code, 0, hung.out);
   assert.match(hung.out, new RegExp(`${hungId}: Native crash, couldn't process \\(couldn't run minidump-stackwalk: ETIMEDOUT\\)`));
 });
+test("a misconfigured --stackwalk stops the run without failing anything; --retry-failed re-queues failures", async () => {
+  const { projects } = await (await fetch(`${base}/api/projects`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+  const up = crashpadUpload(Buffer.concat([Buffer.from("MDMP"), Buffer.alloc(100, 4)]), "4.0.0");
+  const id = await upload(projects[0].electronUrl, up.body, up.contentType);
+  const bad = cli("process", "--stackwalk", path.join(root, "README.md")); // not a program
+  assert.equal(bad.code, 1, bad.out);
+  assert.match(bad.out, /Check --stackwalk/);
+  const pending = await (await fetch(`${base}/api/minidumps`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+  assert.ok(pending.pending.some((e) => e.id === id), "still pending");
+
+  const fake = path.join(root, "test", "node", "fake-stackwalk.mjs");
+  const run = cli("process", "--retry-failed", "--stackwalk", fake);
+  assert.equal(run.code, 0, run.out);
+  assert.match(run.out, /failed report\(s\) are pending again/);
+  assert.match(run.out, new RegExp(`${id}: EXCEPTION_ACCESS_VIOLATION_WRITE`));
+});

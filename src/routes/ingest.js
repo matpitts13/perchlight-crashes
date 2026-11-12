@@ -26,7 +26,7 @@ const EVENT_INLINE_MAX = 256 * KB; // larger events are stored raw and processed
 const UNREADABLE_KEEP = 64 * KB;
 const ENVELOPE_INFLATE_MAX = 4 * 1024 * KB; // larger inflated envelopes are kept raw for the CLI
 const HEADER_PEEK_MAX = 64 * KB;
-const ENVELOPE_PREFIX_MAX = 1024 * KB; // how much of an oversize envelope is read
+
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -118,16 +118,12 @@ async function parseEnvelopeBody(request, bytes, label, cfg) {
   let data = bytes;
   let partial = false;
   if (enc) {
-    try {
-      data = (await inflate(bytes, enc, { maxOut: ENVELOPE_INFLATE_MAX })).bytes;
-    } catch (err) {
-      if (!(err instanceof BodyError && err.reason === "too-large-inflated")) throw err;
-      // Too big to inflate here (a minidump usually): read only its start, which
-      // holds the header, the event and the attachments' headers. The whole
-      // body is kept as received, and the CLI reads the rest.
-      data = (await inflate(bytes, enc, { maxOut: ENVELOPE_PREFIX_MAX, until: () => false })).bytes;
-      partial = true;
-    }
+    // Inflated once, up to 4 MB. If there's more (a minidump, usually), only
+    // that start is read: it holds the header, the event and the attachments'
+    // headers. The whole body is kept as received, and the CLI reads the rest.
+    const out = await inflate(bytes, enc, { maxOut: ENVELOPE_INFLATE_MAX, truncate: true });
+    data = out.bytes;
+    partial = !out.complete;
   }
   let env;
   try {
@@ -162,12 +158,15 @@ async function parseEnvelopeBody(request, bytes, label, cfg) {
   const hasMinidump = attachments.some((a) => a.kind === "minidump");
   const raw = attachments.length ? { bytes, contentType, encoding: enc, container: "envelope", attachments } : null;
   if (partial && (!eventItem || eventItem.item.truncated) && !hasMinidump) return large();
+  // Past the cut there may be more items (a minidump after a big log): kept
+  // in R2 with the rest, marked for the CLI to read.
+  const tail = partial ? [{ name: "envelope (rest not read yet)", kind: "raw", size: bytes.length, container: "envelope" }] : [];
   if (partial && eventItem?.item.truncated) {
     // The event itself is cut off: the CLI sends it back with the stack trace.
-    return { report: { ...fromCrashpad({}, {}), extra: { largeEnvelope: bytes.length } }, raw: { bytes, contentType, encoding: enc, container: "envelope", attachments }, discarded, envelopeHeader: env.header };
+    return { report: { ...fromCrashpad({}, {}), extra: { largeEnvelope: bytes.length } }, raw: { bytes, contentType, encoding: enc, container: "envelope", attachments: [...attachments, ...tail] }, discarded, envelopeHeader: env.header };
   }
   if (!eventItem) {
-    if (hasMinidump) return { report: fromCrashpad({}, {}), raw, discarded, envelopeHeader: env.header };
+    if (hasMinidump) return { report: fromCrashpad({}, {}), raw: { ...raw, attachments: [...attachments, ...tail] }, discarded, envelopeHeader: env.header };
     // Attachments with no event to belong to: counted, not kept.
     if (attachments.length) discarded["attachment (no event)"] = attachments.length;
     return { report: null, raw: null, discarded, envelopeHeader: env.header };
@@ -184,7 +183,15 @@ async function parseEnvelopeBody(request, bytes, label, cfg) {
   }
   const ev = itemJson(data, eventItem.item);
   if (!ev || typeof ev !== "object") throw new Unreadable("the event item isn't JSON");
-  return { report: fromSentryEvent(ev, { hasMinidump }), raw, discarded, envelopeHeader: env.header };
+  const report = fromSentryEvent(ev, { hasMinidump });
+  if (partial && !hasMinidump) {
+    // A complete event, but the envelope goes on past what was read: grouped
+    // now, and pending until the CLI has looked at the rest.
+    report.forcePending = true;
+    report.extra = { ...report.extra, partialEnvelope: true };
+    return { report, raw: { bytes, contentType, encoding: enc, container: "envelope", attachments: [...attachments, ...tail] }, discarded, envelopeHeader: env.header };
+  }
+  return { report, raw: partial ? { ...raw, attachments: [...attachments, ...tail] } : raw, discarded, envelopeHeader: env.header };
 }
 
 async function parseJsonBody(bytes, label, max) {
@@ -220,9 +227,15 @@ export function resetRefusalCounters() {
   firstSeen.clear();
 }
 
-async function countRefusal(env, day, projectId, column) {
+/**
+ * @param projectId the id in the URL (the counter row goes to it if it exists, else project 0)
+ * @param knownId   the project's id once it's known to exist; until then every
+ *                  URL shares one bucket, so junk sent to /api/1/, /api/2/, ...
+ *                  gets one exact write per kind per day, not one per request
+ */
+async function countRefusal(env, day, projectId, column, knownId = 0) {
   const n = Math.max(1, Number(env.REFUSAL_SAMPLE ?? 100) || 100);
-  const key = `${day}:${projectId}:${column}`;
+  const key = `${day}:${knownId ?? 0}:${column}`;
   if (!firstSeen.has(key)) {
     if (firstSeen.size >= FIRST_SEEN_MAX) firstSeen.delete(firstSeen.keys().next().value);
     firstSeen.set(key, true);
@@ -298,11 +311,11 @@ export async function handleIngest(request, env, ctx, { projectId, endpoint, url
   }
   const project = await projectAndBudget(env, projectId, day);
   if (!project || !project.active || !auth.key || auth.key !== project.public_key) {
-    await countRefusal(env, day, projectId, "rejected_key");
+    await countRefusal(env, day, projectId, "rejected_key", project?.id);
     return reply(403, { detail: !auth.key ? "No key: add ?sentry_key=<public key> or an X-Sentry-Auth header." : "Wrong or switched-off key for this project." });
   }
   if (project.budget_full) {
-    await countRefusal(env, day, projectId, "over_budget_est");
+    await countRefusal(env, day, projectId, "over_budget_est", project.id);
     const wait = secondsToMidnight(now);
     return reply(429, { detail: "Today's report budget is used up; try again after 00:00 UTC." }, { "Retry-After": String(wait), "X-Sentry-Rate-Limits": stopAllHeader(wait) });
   }
@@ -321,7 +334,7 @@ export async function handleIngest(request, env, ctx, { projectId, endpoint, url
     if (err instanceof Unreadable) unreadable = err.reason;
     else if (err instanceof BodyError && err.status === 400) unreadable = err.message.slice(0, 120);
     else if (err instanceof BodyError) {
-      await countRefusal(env, day, projectId, "rejected_size");
+      await countRefusal(env, day, projectId, "rejected_size", project.id);
       return reply(err.status, { detail: err.message });
     } else throw err;
   }
@@ -329,13 +342,13 @@ export async function handleIngest(request, env, ctx, { projectId, endpoint, url
   if (parsed?.envelopeHeader) {
     const full = collectAuth(request, url, parsed.envelopeHeader);
     if (full.conflict || (full.dsnProject !== undefined && full.dsnProject !== projectId)) {
-      await countRefusal(env, day, projectId, "rejected_key");
+      await countRefusal(env, day, projectId, "rejected_key", project.id);
       return reply(403, { detail: "The keys (or project ids) in this request don't match." });
     }
   }
 
   if (!(await allowReport(env, cfg, projectId, parsed?.report?.installId, ip))) {
-    await countRefusal(env, day, projectId, "rate_limited_est");
+    await countRefusal(env, day, projectId, "rate_limited_est", project.id);
     return reply(429, { detail: "Too many reports from this install; try again in a minute." }, { "Retry-After": "60", "X-Sentry-Rate-Limits": stopAllHeader(60) });
   }
 

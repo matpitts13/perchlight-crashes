@@ -76,7 +76,8 @@ export function actualEncoding(label, bytes) {
  * the start of the body is inflated) and returns { bytes, complete: false }.
  * Refuses output over maxOut.
  */
-export async function inflate(bytes, format, { maxOut = 64 * 1024 * 1024, until } = {}) {
+/** With truncate, output past maxOut isn't an error: the first maxOut bytes come back with complete: false. */
+export async function inflate(bytes, format, { maxOut = 64 * 1024 * 1024, until, truncate = false } = {}) {
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream(format));
   const reader = stream.getReader();
   const parts = [];
@@ -97,6 +98,7 @@ export async function inflate(bytes, format, { maxOut = 64 * 1024 * 1024, until 
         }
       } else if (total > maxOut) {
         await reader.cancel().catch(() => {});
+        if (truncate) return { bytes: concat(parts, total).subarray(0, maxOut), complete: false };
         throw new BodyError(413, "too-large-inflated", `The body inflates to more than ${maxOut} bytes.`);
       }
     }
